@@ -1,7 +1,19 @@
 # Untracked resumable sessions in the Closed tab
 
 **Date:** 2026-06-21
-**Status:** Part 1 approved (pending spec review). Part 2 (Adopt) deferred — see end.
+**Status:** ⚠️ SUPERSEDED BY UPSTREAM (2026-06-23). Not implemented.
+
+> Upstream (t-mercier) shipped this independently in v0.2.x as an **Import** flow:
+> `discover_sessions` (reader.rs) scans `~/.claude/projects/*.jsonl`, excludes
+> already-managed sessions, derives a title from the first real user prompt, and
+> excludes subagents via `isSidechain`/`<command-name>` skip; `import_session` +
+> the `/import-session` skill adopt a chosen session (launcher-style, app writes
+> nothing). That covers Part 1 discovery and all of Part 2 (Adopt). The only thing
+> upstream presents differently: untracked sessions appear in a **+Import picker**,
+> not as cards in the Closed tab. We chose to retire this feature and adopt
+> upstream's. The **roadmap section at the end remains net-new and valid.**
+
+**Original status (historical):** Part 1 approved (pending spec review). Part 2 (Adopt) deferred — see end.
 
 ## Problem
 
