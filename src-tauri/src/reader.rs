@@ -2,12 +2,13 @@
 //! Running sessions (sessions/*.json + active-sessions.json) + historical
 //! sessions (notes.md scan). Transcript-derived fields come with the terminal pass.
 use crate::config::home;
+use crate::git;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{SystemTime};
 
 // Transcript fold cache, keyed by sessionId and validated by the file's (len, mtime).
 // The poll re-reads transcripts every 5s; for idle/historical sessions the file is
@@ -17,15 +18,6 @@ use std::time::{Duration, Instant, SystemTime};
 type TranscriptEntry = (PathBuf, u64, Option<SystemTime>, Transcript);
 static TRANSCRIPT_CACHE: LazyLock<Mutex<HashMap<String, TranscriptEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-// git_info spawns 2-3 `git` subprocesses per cwd; cache the result per cwd with a
-// short TTL so a 5s poll doesn't re-fork for every session every time. Branch/worktree
-// staleness up to the TTL is fine for a dashboard.
-// cwd → (cached-at, branch, worktree); entries expire after GIT_TTL.
-type GitEntry = (Instant, Value, Value);
-static GIT_CACHE: LazyLock<Mutex<HashMap<String, GitEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-const GIT_TTL: Duration = Duration::from_secs(15);
 
 /// Mirror of isProcessAlive: alive if kill(pid,0) succeeds, or EPERM (exists but
 /// we can't signal it).
@@ -41,63 +33,6 @@ fn alive(pid: i64) -> bool {
     }
 }
 
-/// Run a git command in `cwd`, returning trimmed stdout (None on error/empty).
-fn run_git(cwd: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
-}
-
-/// (branch, worktree-toplevel) for a session's cwd — cached per cwd with a short TTL.
-fn git_info(cwd: &str) -> (Value, Value) {
-    if cwd.is_empty() {
-        return (Value::Null, Value::Null);
-    }
-    if let Some((t, b, w)) = GIT_CACHE.lock().unwrap().get(cwd) {
-        if t.elapsed() < GIT_TTL {
-            return (b.clone(), w.clone());
-        }
-    }
-    let (b, w) = git_info_uncached(cwd);
-    GIT_CACHE
-        .lock()
-        .unwrap()
-        .insert(cwd.to_string(), (Instant::now(), b.clone(), w.clone()));
-    (b, w)
-}
-
-/// (branch, worktree-toplevel) for a session's cwd — both null if it isn't a repo.
-fn git_info_uncached(cwd: &str) -> (Value, Value) {
-    let branch = run_git(cwd, &["symbolic-ref", "--short", "HEAD"])
-        .or_else(|| run_git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]));
-    // Only surface "worktree" for a genuine LINKED worktree (`git worktree add`),
-    // not the main clone. A session that merely worked inside a normal repo didn't
-    // create a worktree, so it shouldn't show one. A linked worktree's per-worktree
-    // git dir (`.git/worktrees/<id>`) differs from the shared common dir; in the
-    // main working tree the two are identical.
-    let git_dir = run_git(cwd, &["rev-parse", "--absolute-git-dir"]);
-    let common_dir = run_git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    let worktree = match (git_dir, common_dir) {
-        (Some(g), Some(c)) if g != c => run_git(cwd, &["rev-parse", "--show-toplevel"]),
-        _ => None,
-    };
-    (
-        branch.map(Value::String).unwrap_or(Value::Null),
-        worktree.map(Value::String).unwrap_or(Value::Null),
-    )
-}
 
 /// Fields pulled from a session's transcript (jsonl). The transcript is the
 /// source of truth for where a session actually works + its branch + last reply.
@@ -120,10 +55,10 @@ struct Transcript {
     launch_cwd: Option<String>,
     // Whether the transcript .jsonl was actually found+read. A closed/archived
     // session whose transcript was deleted/rotated CANNOT be `--resume`d (the
-    // conversation no longer exists anywhere) — only `/restart`ed from notes.
+    // conversation no longer exists anywhere) — only `/restart-session`ed from notes.
     found: bool,
     // Last-modified time of the transcript file — used to detect a session that was
-    // reopened (resumed) and worked on after its last /close (transcript touched on a
+    // reopened (resumed) and worked on after its last /close-session (transcript touched on a
     // later day) → reclassify closed → stale.
     mtime: Option<SystemTime>,
 }
@@ -199,6 +134,12 @@ fn read_transcript(sid: &str) -> Transcript {
     }
 
     let mut t = Transcript::default();
+    // KNOWN OVERHEAD (audit, deferred): a miss below is not cached, so every poll
+    // re-runs this read_dir + per-subdir stat for each sid whose .jsonl is gone
+    // (rotated/deleted historical sessions). Measured cost is small (one dir scan,
+    // VFS-cached), so it's left as-is. If it ever matters, the fix is a per-poll
+    // sid→path index built once (one read_dir, one pass) — NOT a TTL negative cache,
+    // which would hide a transcript that appears mid-session for up to the TTL.
     let projects = home().join(".claude").join("projects");
     let dirs = match fs::read_dir(&projects) {
         Ok(d) => d,
@@ -272,13 +213,205 @@ fn read_transcript(sid: &str) -> Transcript {
 }
 
 /// The directory `claude` was launched from for a session — what `--resume` and
-/// `/restart` must cd into (Claude Code keys resume by launch dir). Mirrors the
+/// `/restart-session` must cd into (Claude Code keys resume by launch dir). Mirrors the
 /// Electron resolveSessionCwd (which returned the transcript's first cwd).
 pub fn resolve_session_cwd(sid: &str) -> Option<String> {
     if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return None;
     }
     read_transcript(sid).launch_cwd
+}
+
+/// Fall-back launch dir for a slug when its transcript cwd is gone (closed/archived
+/// sessions usually have no live transcript): find its `notes.md` under a configured
+/// scanDir and return that SPACE's root — the scanDir base's parent, i.e. `<space>` in
+/// `<space>/<CATEGORY>/<slug>`. So a Work session restarts in Work, not in $HOME.
+pub fn resolve_slug_cwd(slug: &str) -> Option<String> {
+    if slug.is_empty()
+        || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let cfg = crate::config::load();
+    let dirs = cfg.get("scanDirs").and_then(Value::as_array)?;
+    for sd in dirs {
+        let base = match sd.get("base").and_then(Value::as_str) {
+            Some(b) => b,
+            None => continue,
+        };
+        if std::path::Path::new(base).join(slug).join("notes.md").is_file() {
+            return std::path::Path::new(base)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Claude Code prepends machine context to the first user turn — skill bodies,
+/// slash-command echoes, system reminders, CLAUDE.md dumps, tool results. None of
+/// those make a useful session title, so skip them and take the first genuine prompt.
+fn is_title_noise(s: &str) -> bool {
+    let t = s.trim_start();
+    t.is_empty()
+        || t.starts_with('<') // <command-name> / <system-reminder> / <local-command-stdout> …
+        || t.starts_with("Caveat:")
+        || t.starts_with("Base directory for this skill")
+        || t.starts_with("Contents of ")
+        || t.to_lowercase().contains("system-reminder")
+}
+
+/// A transcript's title + launch dir + whether to skip it. The title is the first
+/// genuine user prompt (past the injected noise above); `skip` is set for transcripts
+/// that aren't real interactive sessions — slash-command / skill one-off runs (the
+/// first user turn carries `<command-name>` markup) and sub-agent sidechains. Iterator-
+/// based + early-return so we don't load a huge .jsonl just for the header.
+fn discover_meta_lines<I: Iterator<Item = String>>(lines: I) -> (Option<String>, Option<String>, bool) {
+    let mut title: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut skip = false;
+    let mut seen_user = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let ev: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if ev.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            skip = true; // sub-agent transcript, not a user session
+        }
+        if cwd.is_none() {
+            if let Some(c) = ev.get("cwd").and_then(Value::as_str) {
+                cwd = Some(c.to_string());
+            }
+        }
+        if ev.get("type").and_then(Value::as_str) == Some("user") {
+            let content = ev.get("message").and_then(|m| m.get("content"));
+            // A user turn can be a string or an array of blocks; the real prompt may
+            // sit AFTER an injected block, so scan all text for the first non-noise one.
+            let texts: Vec<&str> = match content {
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            // The first user turn of a slash-command / skill run carries the command
+            // markup → it's a one-off, not a session to import.
+            if !seen_user {
+                seen_user = true;
+                if texts.iter().any(|t| t.contains("<command-name>") || t.contains("<command-message>")) {
+                    skip = true;
+                }
+            }
+            if title.is_none() {
+                if let Some(t) = texts.into_iter().map(str::trim).find(|t| !is_title_noise(t)) {
+                    title = Some(t.chars().take(100).collect());
+                }
+            }
+        }
+        if title.is_some() && cwd.is_some() && seen_user {
+            break;
+        }
+    }
+    (title, cwd, skip)
+}
+
+fn discover_meta(path: &std::path::Path) -> (Option<String>, Option<String>, bool) {
+    use std::io::{BufRead, BufReader};
+    match fs::File::open(path) {
+        Ok(f) => discover_meta_lines(BufReader::new(f).lines().map_while(Result::ok)),
+        Err(_) => (None, None, false),
+    }
+}
+
+/// sessionIds the app already manages — registered in active-sessions.json OR carried
+/// in a notes.md frontmatter under the configured roots (covers running/closed/archived).
+/// Used to exclude already-managed transcripts from the import picker.
+fn managed_session_ids() -> HashSet<String> {
+    let claude = home().join(".claude");
+    let mut ids = HashSet::new();
+    if let Ok(s) = fs::read_to_string(claude.join("active-sessions.json")) {
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&s) {
+            ids.extend(m.keys().cloned());
+        }
+    }
+    let cfg = crate::config::load();
+    if let Some(dirs) = cfg.get("scanDirs").and_then(Value::as_array) {
+        for sd in dirs {
+            let base = match sd.get("base").and_then(Value::as_str) {
+                Some(b) => b,
+                None => continue,
+            };
+            if let Ok(entries) = fs::read_dir(base) {
+                for e in entries.flatten() {
+                    if let Ok(c) = fs::read_to_string(e.path().join("notes.md")) {
+                        if let Some(sid) = parse_frontmatter(&c).get("session_id") {
+                            ids.insert(sid.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// The most-recent *unmanaged* Claude Code transcripts (`~/.claude/projects/**/<id>.jsonl`
+/// with no managing notes.md) — fuel for the "Import a session" picker. Capped to the
+/// 30 newest by mtime (the picker is for recent work; older ones aren't the use case).
+#[tauri::command(async)]
+pub fn discover_sessions() -> Vec<Value> {
+    let projects = home().join(".claude").join("projects");
+    let managed = managed_session_ids();
+    let mut rows: Vec<(u64, Value)> = Vec::new();
+    let dirs = match fs::read_dir(&projects) {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    for d in dirs.flatten() {
+        let pdir = d.path();
+        if !pdir.is_dir() {
+            continue;
+        }
+        let files = match fs::read_dir(&pdir) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        for f in files.flatten() {
+            let path = f.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let sid = match path.file_stem().and_then(|s| s.to_str()) {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            if managed.contains(&sid) {
+                continue;
+            }
+            let mtime = fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (title, cwd, skip) = discover_meta(&path);
+            if skip {
+                continue; // slash-command / skill one-off or sub-agent sidechain, not a session
+            }
+            rows.push((
+                mtime,
+                json!({ "sessionId": sid, "title": title, "cwd": cwd, "mtime": mtime }),
+            ));
+        }
+    }
+    rows.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime)); // newest first
+    rows.into_iter().take(30).map(|(_, v)| v).collect()
 }
 
 /// Extract a markdown section body: text between "## <heading>\n" and the next "## ".
@@ -360,9 +493,45 @@ fn running_session_ids() -> (HashSet<String>, HashSet<String>) {
     (ids, notes)
 }
 
+/// The root name a notes.md belongs to, matched by the longest scanDir `base` it
+/// sits under. Null when no configured root contains it (e.g. an ad-hoc session
+/// outside every root) — the renderer treats Null as "shown under every root".
+fn root_for_notes_path(cfg: &Value, notes_path: &str) -> Value {
+    let mut best: Option<(usize, Value)> = None;
+    if let Some(dirs) = cfg.get("scanDirs").and_then(Value::as_array) {
+        for sd in dirs {
+            if let Some(base) = sd.get("base").and_then(Value::as_str) {
+                // Component-aware: `/w/FEAT` must NOT match `/w/FEAT-bug/…`. A plain
+                // string prefix would (mirrors notes_md_under_root in lib.rs).
+                if std::path::Path::new(notes_path).starts_with(base)
+                    && best.as_ref().map(|(l, _)| base.len() > *l).unwrap_or(true)
+                {
+                    best = Some((base.len(), sd.get("root").cloned().unwrap_or(Value::Null)));
+                }
+            }
+        }
+    }
+    best.map(|(_, r)| r).unwrap_or(Value::Null)
+}
+
+/// PR link for a session: explicit frontmatter wins; else (REVIEW only) the PR URL
+/// pasted into the transcript, disambiguated by the number in the session name.
+/// Shared by get_sessions (owned Transcript) and scan_historical (Option<Transcript>);
+/// callers pass the pr_urls slice (empty when there is no transcript).
+fn resolve_pr_link(explicit_fm: Value, category: &str, pr_urls: &[String], name: &str) -> Value {
+    if !explicit_fm.is_null() {
+        explicit_fm
+    } else if category == "REVIEW" {
+        pick_pr_url(pr_urls, name).map(Value::String).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    }
+}
+
 #[tauri::command(async)]
 pub fn get_sessions() -> Vec<Value> {
     let claude = home().join(".claude");
+    let cfg = crate::config::load();
     let active: Value = fs::read_to_string(claude.join("active-sessions.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -411,7 +580,7 @@ pub fn get_sessions() -> Vec<Value> {
         // last activity / PR link from it too.
         let tr = read_transcript(&sid);
         let work_cwd = tr.cwd.clone().unwrap_or_else(|| launch_cwd.to_string());
-        let (branch_git, worktree) = git_info(&work_cwd);
+        let (branch_git, worktree) = git::git_info(&work_cwd);
         let git_branch = if branch_git.is_null() {
             tr.git_branch.map(Value::String).unwrap_or(Value::Null)
         } else {
@@ -422,13 +591,12 @@ pub fn get_sessions() -> Vec<Value> {
         // into the transcript, disambiguated by the number in the session name.
         let category = entry_meta.get("category").and_then(Value::as_str).unwrap_or("");
         let name_str = data.get("name").and_then(Value::as_str).unwrap_or("");
-        let pr_link = if !pr_link_fm.is_null() {
-            pr_link_fm
-        } else if category == "REVIEW" {
-            pick_pr_url(&tr.pr_urls, name_str).map(Value::String).unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
+        let pr_link = resolve_pr_link(pr_link_fm, category, &tr.pr_urls, name_str);
+
+        let root = notes_path
+            .as_deref()
+            .map(|p| root_for_notes_path(&cfg, p))
+            .unwrap_or(Value::Null);
 
         out.push(json!({
             "sessionId": sid,
@@ -439,6 +607,7 @@ pub fn get_sessions() -> Vec<Value> {
             "state": "active",   // lifecycle state: live pid (vs stale/closed/archived)
             "updatedAt": data.get("updatedAt").cloned().unwrap_or(Value::Null),
             "notesPath": notes_path,
+            "root": root,
             "category": entry_meta.get("category").cloned().unwrap_or(Value::Null),
             "ticket": entry_meta.get("ticket").cloned().unwrap_or(Value::Null),
             "goal": goal,
@@ -500,8 +669,8 @@ fn date_to_days(s: &str) -> Option<i64> {
 }
 
 /// True when the transcript was modified on a LATER calendar day than the session's
-/// last `/close` — i.e. the session was reopened (resumed) and worked on without a
-/// fresh `/close`. Day granularity sidesteps timezone/time parsing; strictly-later is
+/// last `/close-session` — i.e. the session was reopened (resumed) and worked on without a
+/// fresh `/close-session`. Day granularity sidesteps timezone/time parsing; strictly-later is
 /// conservative (a genuinely-closed, untouched session never trips it).
 fn reopened_after_close(tr: &Transcript, close_date: &str) -> bool {
     let close_days = match date_to_days(close_date) {
@@ -536,8 +705,8 @@ fn lead_date(line: &str) -> Option<String> {
 
 /// Work-lifecycle status from the `## Session history` section + the relevant date:
 /// - `archived`: an ARCHIVED line.
-/// - `closed`: wrapped up via `/close` — the LAST entry is a completed line (`/save`
-///   marks its entries `(in progress)`, `/close` does not).
+/// - `closed`: wrapped up via `/close-session` — the LAST entry is a completed line (`/save-session`
+///   marks its entries `(in progress)`, `/close-session` does not).
 /// - `stale`: open work whose terminal is gone — last entry still `(in progress)`, or
 ///   the section is empty/absent (never saved/closed). These belong in the Running
 ///   tab, not Closed.
@@ -568,24 +737,24 @@ pub(crate) fn session_history_info(content: &str) -> (String, Option<String>) {
     }
 }
 
-/// Does a `## Session history` line mark a wrap-up (`/close`)?
+/// Does a `## Session history` line mark a wrap-up (`/close-session`)?
 ///
-/// `/close` stamps a summary entry tagged `… | session=<id> | …` with NO in-progress
-/// marker. `/save` writes the same shape but flagged `(in progress)` (still open), and
-/// `/start` writes a bootstrap line without `session=` — both stay `stale`. Older
-/// `/close` output used a `HH:MM → HH:MM` (or `?? → HH:MM`) time range instead of the
+/// `/close-session` stamps a summary entry tagged `… | session=<id> | …` with NO in-progress
+/// marker. `/save-session` writes the same shape but flagged `(in progress)` (still open), and
+/// `/start-session` writes a bootstrap line without `session=` — both stay `stale`. Older
+/// `/close-session` output used a `HH:MM → HH:MM` (or `?? → HH:MM`) time range instead of the
 /// `session=` tag; still honoured for back-compat. (A `→` buried in a free-text summary
 /// like "ADR 0028→0026" isn't preceded by HH:MM, so it doesn't false-positive.)
 fn is_wrapped_up(line: &str) -> bool {
-    // `/save` checkpoints are explicitly mid-session — never a close.
+    // `/save-session` checkpoints are explicitly mid-session — never a close.
     if line.contains("(in progress)") {
         return false;
     }
-    // Current `/close` format: a summary entry carrying `session=<id>`.
+    // Current `/close-session` format: a summary entry carrying `session=<id>`.
     if line.contains("session=") {
         return true;
     }
-    // Legacy `/close` format: a leading "HH:MM → HH:MM" (or "?? → HH:MM") time range.
+    // Legacy `/close-session` format: a leading "HH:MM → HH:MM" (or "?? → HH:MM") time range.
     let Some(pos) = line.find('→') else {
         return false;
     };
@@ -625,6 +794,7 @@ fn scan_historical() -> Vec<Value> {
             None => continue,
         };
         let category = sd.get("category").and_then(Value::as_str).unwrap_or("");
+        let root = sd.get("root").cloned().unwrap_or(Value::Null);
         let entries = match fs::read_dir(base) {
             Ok(e) => e,
             Err(_) => continue,
@@ -644,8 +814,8 @@ fn scan_historical() -> Vec<Value> {
             let notes_path = notes.to_string_lossy().into_owned();
             let tr = fm.get("session_id").map(|sid| read_transcript(sid));
             // A "closed" session whose transcript was touched on a LATER day than its
-            // last /close was reopened (resumed) + worked on without re-closing →
-            // surface it as stale (open work) rather than closed. (Resume/restart don't
+            // last /close-session was reopened (resumed) + worked on without re-closing →
+            // surface it as stale (open work) rather than closed. (Resume/restart-session don't
             // write the notes, so this transcript-mtime check is the only reliable
             // signal; genuinely-closed sessions, untouched since, stay closed.)
             if hist_status == "closed" {
@@ -691,19 +861,8 @@ fn scan_historical() -> Vec<Value> {
             let resumable = tr.as_ref().map(|t| t.found).unwrap_or(false);
             // PR link: explicit frontmatter wins; else (REVIEW only) the PR URL pasted
             // into the transcript, disambiguated by the number in the session name.
-            let pr_link = {
-                let explicit = fv(&fm, "pr_link");
-                if !explicit.is_null() {
-                    explicit
-                } else if cat == "REVIEW" {
-                    tr.as_ref()
-                        .and_then(|t| pick_pr_url(&t.pr_urls, name.as_str()))
-                        .map(Value::String)
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                }
-            };
+            let pr_urls = tr.as_ref().map(|t| t.pr_urls.as_slice()).unwrap_or(&[]);
+            let pr_link = resolve_pr_link(fv(&fm, "pr_link"), &cat, pr_urls, name.as_str());
             let cwd = tr.and_then(|t| t.launch_cwd).unwrap_or(scope_root);
 
             out.push(json!({
@@ -712,6 +871,7 @@ fn scan_historical() -> Vec<Value> {
                 "cwd": cwd,
                 "resumable": resumable,
                 "category": cat,
+                "root": root.clone(),
                 "ticket": fv(&fm, "ticket"),
                 "name": name,
                 "branch": fv(&fm, "branch"),
@@ -764,10 +924,34 @@ fn bucket_by_status(all: Vec<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        bucket_by_status, date_to_days, extract_pr_urls, lead_date, parse_frontmatter, pick_pr_url,
-        reopened_after_close, session_history_info, Transcript,
+        bucket_by_status, date_to_days, discover_meta_lines, extract_pr_urls, lead_date,
+        parse_frontmatter, pick_pr_url, reopened_after_close, root_for_notes_path,
+        session_history_info, Transcript,
     };
     use serde_json::json;
+
+    #[test]
+    fn root_for_notes_path_matches_longest_base_and_handles_unknown() {
+        let cfg = json!({
+            "scanDirs": [
+                { "category": "FEAT", "base": "/w/FEAT", "root": "Work" },
+                { "category": "PERSO", "base": "/p/PERSO", "root": "Perso" },
+                // Same category name under a second root — the longer base must win.
+                { "category": "AI-SYSTEM", "base": "/w/AI-SYSTEM", "root": "Work" },
+                { "category": "AI-SYSTEM", "base": "/p/AI-SYSTEM", "root": "Perso" },
+            ]
+        });
+        let root = |p: &str| root_for_notes_path(&cfg, p);
+        assert_eq!(root("/w/FEAT/my-slug/notes.md"), json!("Work"));
+        assert_eq!(root("/p/PERSO/x/notes.md"), json!("Perso"));
+        assert_eq!(root("/p/AI-SYSTEM/x/notes.md"), json!("Perso"));
+        assert_eq!(root("/w/AI-SYSTEM/x/notes.md"), json!("Work"));
+        // Component-aware: a sibling that merely shares a string prefix with a base
+        // (FEAT vs FEAT-bug) must NOT be tagged — only a real path-component match counts.
+        assert_eq!(root("/w/FEAT-bug/x/notes.md"), json!(null));
+        // Outside every configured root → Null (renderer shows it under all roots).
+        assert_eq!(root("/tmp/elsewhere/notes.md"), json!(null));
+    }
 
     #[test]
     fn parse_frontmatter_strips_quotes_drops_empty_requires_closing() {
@@ -794,21 +978,21 @@ mod tests {
             let content = format!("## Goal\nx\n\n## Session history\n{hist}\n");
             session_history_info(&content).0
         };
-        // /close — current format: `… | session=<id> | summary`, no (in progress)
+        // /close-session — current format: `… | session=<id> | summary`, no (in progress)
         assert_eq!(
             status("- 2026-06-19 21:11 | session=abc | transcript=/p.jsonl | Merged the fix"),
             "closed"
         );
-        // /save checkpoint — same shape but explicitly mid-session
+        // /save-session checkpoint — same shape but explicitly mid-session
         assert_eq!(
             status("- 2026-06-19 19:22 (in progress) | session=abc | transcript=/p.jsonl | Triaged"),
             "stale"
         );
-        // /start bootstrap — no session= marker
+        // /start-session bootstrap — no session= marker
         assert_eq!(status("- 2026-06-18 16:53 — session started (BUG | slug | TICKET)."), "stale");
-        // legacy /close — leading "HH:MM → HH:MM" time range
+        // legacy /close-session — leading "HH:MM → HH:MM" time range
         assert_eq!(status("- 2026-06-10 | 09:00 → 11:30 | wrapped up"), "closed");
-        // a /save AFTER a close (reopened, last line in progress) → stale
+        // a /save-session AFTER a close (reopened, last line in progress) → stale
         assert_eq!(
             status("- 2026-06-18 | session=abc | closed it\n- 2026-06-19 (in progress) | session=abc | back at it"),
             "stale"
@@ -830,6 +1014,38 @@ mod tests {
         let (status, date) = session_history_info(content);
         assert_eq!(status, "closed");
         assert_eq!(date.as_deref(), Some("2026-06-20 00:03"));
+    }
+
+    #[test]
+    fn discover_meta_lines_takes_first_real_user_msg_and_first_cwd() {
+        let lines = vec![
+            r#"{"type":"user","cwd":"/Users/dev/proj","message":{"content":"<system-reminder>ctx</system-reminder>"}}"#.to_string(),
+            r#"{"type":"assistant","cwd":"/Users/dev/proj","message":{"content":[{"type":"text","text":"working"}]}}"#.to_string(),
+            r#"{"type":"user","cwd":"/Users/dev/elsewhere","message":{"content":"Fix the checkout bug"}}"#.to_string(),
+        ];
+        let (title, cwd, skip) = discover_meta_lines(lines.into_iter());
+        assert_eq!(title.as_deref(), Some("Fix the checkout bug")); // injected noise skipped
+        assert_eq!(cwd.as_deref(), Some("/Users/dev/proj")); // FIRST cwd (launch dir)
+        assert!(!skip); // a plain session (no command markup) is kept
+        // slash-command run (first user turn carries <command-name>) → skipped
+        let cmd = vec![r#"{"type":"user","message":{"content":"<command-name>/release-notes</command-name>\n<command-args></command-args>"}}"#.to_string(),
+            r#"{"type":"user","message":{"content":"Generate the release notes for the current PR"}}"#.to_string()];
+        assert!(discover_meta_lines(cmd.into_iter()).2);
+        // sub-agent sidechain → skipped
+        let side = vec![r#"{"type":"user","isSidechain":true,"message":{"content":"do a thing"}}"#.to_string()];
+        assert!(discover_meta_lines(side.into_iter()).2);
+        // injected noise (skill body, system-reminder) is skipped; real prompt wins
+        let noisy = vec![
+            r#"{"type":"user","message":{"content":"Base directory for this skill is /x"}}"#.to_string(),
+            r#"{"type":"user","message":{"content":"Generate the release notes"}}"#.to_string(),
+        ];
+        assert_eq!(discover_meta_lines(noisy.into_iter()).0.as_deref(), Some("Generate the release notes"));
+        // array with an injected block THEN the real prompt → picks the real one
+        let arr = vec![r#"{"type":"user","message":{"content":[{"type":"text","text":"<system-reminder>x</system-reminder>"},{"type":"text","text":"hello there"}]}}"#.to_string()];
+        assert_eq!(discover_meta_lines(arr.into_iter()).0.as_deref(), Some("hello there"));
+        // no real user message → no title
+        let none = vec![r#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}"#.to_string()];
+        assert_eq!(discover_meta_lines(none.into_iter()).0, None);
     }
 
     #[test]
@@ -893,7 +1109,7 @@ mod tests {
 
     #[test]
     fn history_stale_when_last_entry_is_in_progress() {
-        // /save leaves an "(in progress)" line; killing the terminal never closes it.
+        // /save-session leaves an "(in progress)" line; killing the terminal never closes it.
         let n = "## Session history\n- 2026-06-10 09:00 (in progress) | session=x | saved\n";
         assert_eq!(state_of(n), "stale");
     }
@@ -912,28 +1128,28 @@ mod tests {
 
     #[test]
     fn history_stale_when_last_entry_is_a_start_bootstrap_line() {
-        // A /start bootstrap line is NOT a wrap-up (no HH:MM → time range).
-        let n = "## Session history\n- 2026-06-11: /start — workspace bootstrapped, context imported.\n";
+        // A /start-session bootstrap line is NOT a wrap-up (no HH:MM → time range).
+        let n = "## Session history\n- 2026-06-11: /start-session — workspace bootstrapped, context imported.\n";
         assert_eq!(state_of(n), "stale");
     }
 
     #[test]
     fn history_stale_when_arrow_is_free_text_not_a_time_range() {
-        // A "→" inside the summary must not be read as the /close time-range arrow.
+        // A "→" inside the summary must not be read as the /close-session time-range arrow.
         let n = "## Session history\n- 2026-06-11: note about ADR 0028→0026 migration\n";
         assert_eq!(state_of(n), "stale");
     }
 
     #[test]
     fn history_closed_with_unknown_start_time() {
-        // /close fallback "?? → HH:MM" still counts as wrapped up.
+        // /close-session fallback "?? → HH:MM" still counts as wrapped up.
         let n = "## Session history\n- 2026-06-11 ?? → 16:30 | session=x | wrapped up\n";
         assert_eq!(state_of(n), "closed");
     }
 
     #[test]
     fn history_closed_after_saves_then_close() {
-        // Several /save (in progress) lines, then a final /close completed line → closed.
+        // Several /save-session (in progress) lines, then a final /close-session completed line → closed.
         let n = "## Session history\n- 2026-06-09 (in progress) | s1\n- 2026-06-10 (in progress) | s2\n- 2026-06-11 10:00 → 10:30 | wrapped up\n";
         assert_eq!(state_of(n), "closed");
     }

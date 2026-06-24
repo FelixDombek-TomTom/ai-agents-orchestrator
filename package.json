@@ -1,8 +1,8 @@
 {
   "name": "ai-agents-orchestrator",
-  "version": "1.0.0",
+  "version": "0.2.2",
   "description": "Live mission control for all your parallel Claude Code sessions — a native macOS dashboard.",
-  "license": "PolyForm-Noncommercial-1.0.0",
+  "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://github.com/t-mercier/ai-agents-orchestrator",
   "repository": {
     "type": "git",

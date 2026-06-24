@@ -1,16 +1,16 @@
 ---
-name: start
+name: start-session
 description: >-
   Open a new session: creates a workspace + notes.md under the category's
   configured folder, registers it in ~/.claude/active-sessions.json, syncs the
   git repo, and renames the session. Categories & note locations come from your
-  config. Aborts if the workspace already exists (use /restart instead).
-  Trigger on "/start", "start a session", "/start FEAT PROJ-123 short-name".
+  config. Aborts if the workspace already exists (use /restart-session instead).
+  Trigger on "/start-session", "start a session", "/start-session FEAT PROJ-123 short-name".
 allowed-tools: Bash Read Write AskUserQuestion
 argument-hint: "<CATEGORY> <TICKET-OR-NAME> [name]"
 ---
 
-# /start — open a session
+# /start-session — open a session
 
 Bootstraps a per-session workspace with a `notes.md`, registers the active
 session, and syncs the git repo. Categories and their folders come from your
@@ -22,7 +22,7 @@ Settings, not here.
 If plan mode is active (a `Plan mode is active` system reminder is present): stop and print:
 
 > ⚠️ Plan mode is active — this skill writes files and will be blocked.
-> Switch to auto mode, then re-run `/start`.
+> Switch to auto mode, then re-run `/start-session`.
 
 ## Step 1 — Parse arguments
 
@@ -37,14 +37,17 @@ or empty/partial → prompt for missing fields with `AskUserQuestion`.
   categories, or tell the user to add it in Settings / via the +New dialog).
 - `TICKET` — keep only if it matches `^[A-Za-z][A-Za-z0-9]*-[0-9]+$` (e.g. `PROJ-1234`); uppercase it. Else empty.
 - `PR_LINK` — if a `--pr <url>` token appears (the dashboard's +New passes it for REVIEW sessions), capture `<url>` and **strip `--pr <url>` from the args** before computing NAME. Keep only a GitHub PR URL (`https://github.com/owner/repo/pull/N`); else empty. Default empty.
-- `NAME` — anything else (after stripping any `--pr <url>`). If absent and a `TICKET` was given, ask for a short name (3–6 words).
+- `ROOT` — if a `--root <space>` token appears (the dashboard's +New passes it when more than one space is configured, to pick which space a category that exists in several should land under), capture `<space>` and **strip `--root <space>` from the args** before computing NAME. Else empty.
+- `NAME` — anything else (after stripping any `--pr <url>` and `--root <space>`). If absent and a `TICKET` was given, ask for a short name (3–6 words).
 
 ## Step 2 — Compute slug + path
 
 ```bash
 slug() { echo "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g'; }
 if [ -n "$TICKET" ]; then FOLDER="$TICKET"; else FOLDER=$(slug "$NAME"); fi
-TARGET_DIR=$(python3 ~/.claude/skills/lib/aoconfig.py dir "$CATEGORY" "$FOLDER")
+# Pass ROOT (the chosen space) only when set — it disambiguates a category that
+# exists under several spaces. Empty ROOT → aoconfig uses the category's own root.
+TARGET_DIR=$(python3 ~/.claude/skills/lib/aoconfig.py dir "$CATEGORY" "$FOLDER" ${ROOT:+"$ROOT"})
 NOTES_PATH="$TARGET_DIR/notes.md"
 ```
 
@@ -52,7 +55,7 @@ NOTES_PATH="$TARGET_DIR/notes.md"
 
 If `notes.md` already exists at `$NOTES_PATH`, abort:
 
-> Already exists at `$NOTES_PATH`. Use `/restart $FOLDER` to reopen it in this session.
+> Already exists at `$NOTES_PATH`. Use `/restart-session $FOLDER` to reopen it in this session.
 
 Do NOT overwrite.
 

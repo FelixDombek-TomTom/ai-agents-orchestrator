@@ -1,7 +1,8 @@
 mod config;
-mod platform;
 mod pty;
 mod reader;
+mod git;
+mod terminal;
 
 use tauri::Manager;
 
@@ -12,7 +13,12 @@ fn open_external(url: String) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("only http(s) URLs are allowed".into());
     }
-    platform::open_uri(&url)
+    std::process::Command::new("open")
+        .arg("--")
+        .arg(&url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Reveal a path (e.g. a session folder) in Finder. Reject leading-dash paths
@@ -26,33 +32,36 @@ fn open_path(path: String) -> Result<(), String> {
     let abs = std::path::PathBuf::from(&path)
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    platform::open_path(&abs)
+    std::process::Command::new("open")
+        .arg("--")
+        .arg(&abs)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
-/// Read the terminal selector from config and execute `cmd` in an external
-/// terminal via the platform layer. `cmd` is already validated + shell-quoted.
-fn launch_in_terminal(cmd: &str) -> Result<(), String> {
-    let sel = config::load()
-        .get("terminalApp")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    platform::launch_in_terminal(cmd, &sel)
-}
 
 /// Can we reveal an existing terminal window for this session? (Used to decide
 /// whether to OFFER the "Reveal window" button.) Check-only: no focus change, and
 /// the `is running` guard means it won't launch a terminal.
 #[tauri::command(async)]
 fn can_reveal_terminal(pid: i64) -> bool {
-    platform::can_reveal(pid)
+    match terminal::session_tty(pid) {
+        Some(tty) => terminal::scan_terminals(&tty, false),
+        None => false,
+    }
 }
 
 /// Bring the session's existing terminal window/tab to the front (instead of
 /// opening a second instance). Errors if it can't be found.
 #[tauri::command(async)]
 fn reveal_terminal(pid: i64) -> Result<(), String> {
-    platform::reveal(pid)
+    let tty = terminal::session_tty(pid).ok_or("session has no terminal tty")?;
+    if terminal::scan_terminals(&tty, true) {
+        Ok(())
+    } else {
+        Err("couldn't find that terminal window".into())
+    }
 }
 
 /// Strict category token — the real injection boundary, since the config JSON is
@@ -88,7 +97,7 @@ fn open_in_terminal(cwd: String, session_id: String) -> Result<(), String> {
             pty::shell_quote(pty::CLAUDE_MODEL),
         )
     };
-    launch_in_terminal(&cmd)
+    terminal::launch_in_terminal(&cmd)
 }
 
 /// A git branch name safe to pass to `git checkout` and into a shell command.
@@ -136,13 +145,17 @@ fn validate_repo(repo: &str) -> Result<std::path::PathBuf, String> {
     Ok(abs)
 }
 
-/// Launch a NEW session: open `claude` + the `/start` skill in a new iTerm tab.
+/// Launch a NEW session: open `claude` + the `/start-session` skill. Default (external)
+/// opens a new iTerm tab; `embedded` instead returns the command + the notes.md path the
+/// skill will create, so the dashboard can run it in an in-app pty (the renderer keys the
+/// embedded terminal by that notesPath — see the embedded branch).
 /// Launches from a chosen repo (cd + checkout the branch so the session starts on
 /// it) when given, else the category's scope root. The app writes nothing itself —
-/// /start creates the workspace (ADR-001/ADR-012). Category must pass the strict
+/// /start-session creates the workspace (ADR-001/ADR-012). Category must pass the strict
 /// token regex AND exist in config. Repo/branch are pre-flight-validated so errors
 /// surface in the form, not as a dead iTerm tab.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // tauri command: one param per form field
 fn start_session(
     category: String,
     name: String,
@@ -150,11 +163,33 @@ fn start_session(
     repo: String,
     branch: String,
     pr_link: String,
-) -> Result<(), String> {
+    root: String,
+    embedded: bool,
+) -> Result<serde_json::Value, String> {
     let cfg = config::load();
+    // Optional space (root) override — disambiguates a category present in 2+ spaces,
+    // and decides the launch dir + the `--root` the skill writes under. Must be a
+    // declared root and a safe token (it rides the /start-session prompt).
+    let want_root = root.trim();
+    if !want_root.is_empty() {
+        let known = cfg.get("roots").and_then(serde_json::Value::as_array).is_some_and(|rs| {
+            rs.iter().any(|r| r.get("name").and_then(serde_json::Value::as_str) == Some(want_root))
+        });
+        let safe = want_root.len() <= 30
+            && want_root.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !known || !safe {
+            return Err("invalid space".into());
+        }
+    }
     let cats = cfg.get("categories").and_then(serde_json::Value::as_array);
+    // Match the category by (name, root) when a space is given, so the right entry
+    // (and thus the right launch dir) wins for a name that exists under several spaces.
     let cat_def = cats.and_then(|arr| {
-        arr.iter().find(|c| c.get("name").and_then(serde_json::Value::as_str) == Some(&category))
+        arr.iter().find(|c| {
+            c.get("name").and_then(serde_json::Value::as_str) == Some(&category)
+                && (want_root.is_empty()
+                    || c.get("root").and_then(serde_json::Value::as_str) == Some(want_root))
+        })
     });
     let cat_def = match cat_def {
         Some(c) if is_safe_category(&category) => c,
@@ -208,54 +243,122 @@ fn start_session(
     }
 
     // Optional reviewed-PR link (REVIEW sessions). Validated up front; appended as a
-    // `--pr <url>` token the /start skill recognises and writes to the frontmatter.
+    // `--pr <url>` token the /start-session skill recognises and writes to the frontmatter.
     let pr = pr_link.trim();
     if !pr.is_empty() && !is_pr_url(pr) {
         return Err("not a GitHub PR URL (https://github.com/owner/repo/pull/N)".into());
     }
 
-    // /start parses: <CATEGORY> [<TICKET>] <name> [--pr <url>]
+    // /start-session parses: <CATEGORY> [<TICKET>] <name> [--pr <url>] [--root <space>]
     let parts: Vec<&str> = [category.as_str(), safe_ticket.as_str(), safe_name.as_str()]
         .into_iter()
         .filter(|p| !p.is_empty())
         .collect();
-    let mut prompt = format!("/start {}", parts.join(" "));
+    let mut prompt = format!("/start-session {}", parts.join(" "));
     if !pr.is_empty() {
         prompt.push_str(&format!(" --pr {pr}"));
     }
+    // Tell the skill which space to write under (only when one was chosen) — resolves
+    // a category that exists in several spaces. Validated as a safe token above.
+    if !want_root.is_empty() {
+        prompt.push_str(&format!(" --root {want_root}"));
+    }
     let model = pty::CLAUDE_MODEL;
+    // Start NEW sessions in auto mode. /start-session must WRITE notes.md + register the
+    // session in active-sessions.json — plan mode BLOCKS that (the skill aborts at its
+    // mode check), so a +New in plan mode silently does nothing. `--permission-mode auto`
+    // forces a writable mode regardless of the user's persisted default. (Resume/Restart
+    // keep the session's own mode — this is only for fresh sessions.) `auto` is a fixed
+    // literal, no quoting needed.
+    let claude = format!(
+        "claude --model {} --permission-mode auto {}",
+        pty::shell_quote(model),
+        pty::shell_quote(&prompt),
+    );
 
     // Launch dir: the repo (start ON the branch) when given, else the scope root.
     let cmd = if let Some(abs) = &repo_abs {
         let cd = pty::shell_quote(&abs.to_string_lossy());
         if branch.is_empty() {
-            format!("cd {} && claude --model {} {}", cd, pty::shell_quote(model), pty::shell_quote(&prompt))
+            format!("cd {cd} && {claude}")
         } else {
             // `git checkout <branch> --` — the trailing `--` stops the branch from
             // being reinterpreted as a pathspec; `&&` so a failed checkout aborts
             // (visible in iTerm) rather than starting on the wrong branch.
-            format!(
-                "cd {} && git checkout {} -- && claude --model {} {}",
-                cd,
-                pty::shell_quote(branch),
-                pty::shell_quote(model),
-                pty::shell_quote(&prompt),
-            )
+            format!("cd {} && git checkout {} -- && {}", cd, pty::shell_quote(branch), claude)
         }
     } else {
-        let scope = cat_def.get("scope").and_then(serde_json::Value::as_str).unwrap_or("work");
-        let root_key = if scope == "personal" { "personalRoot" } else { "workRoot" };
-        let home = cfg.get("home").and_then(serde_json::Value::as_str).unwrap_or("/");
-        let launch_dir = cfg.get(root_key).and_then(serde_json::Value::as_str).unwrap_or(home);
-        format!("cd {} && claude --model {} {}", pty::shell_quote(launch_dir), pty::shell_quote(model), pty::shell_quote(&prompt))
+        let launch_dir = category_root_dir(&cfg, cat_def);
+        format!("cd {} && {}", pty::shell_quote(&launch_dir), claude)
     };
-    launch_in_terminal(&cmd)
+    if embedded {
+        // Embedded: the dashboard runs `cmd` itself in an in-app pty (not iTerm), so
+        // return the command verbatim + the notes.md path the /start-session skill WILL
+        // create. The renderer keys the embedded terminal by that notesPath — which is
+        // the session's eventual sessionKey — so the card links to its terminal with no
+        // re-key, and pty_spawn's idempotency guard (keyed on it) blocks a double-client.
+        // notesPath MUST match the skill's TARGET_DIR (aoconfig.py `dir`):
+        // <category root>/<CATEGORY>/<folder>/notes.md, folder = ticket || slugify(name).
+        // slugify is byte-faithful to the skill's slug(); keep both in sync.
+        let folder = if safe_ticket.is_empty() { slugify(&safe_name) } else { safe_ticket.clone() };
+        let base = category_root_dir(&cfg, cat_def);
+        let notes_path = format!("{base}/{category}/{folder}/notes.md");
+        return Ok(serde_json::json!({ "command": cmd, "notesPath": notes_path }));
+    }
+    terminal::launch_in_terminal(&cmd)?;
+    Ok(serde_json::json!({}))
 }
 
-/// Reopen a closed/archived session: launch `claude` + the `/restart` skill, which
+/// Slugify a session NAME into a folder slug, byte-faithful to the /start-session skill's
+/// `slug()` = `tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g'`.
+/// ASCII-ONLY on purpose (matches `sed` under the C locale): non-ASCII chars become a
+/// dash, e.g. "Café" → "caf", "réseau" → "r-seau". Used by embedded start_session to
+/// predict the skill's notes.md folder — must stay in lockstep with the skill's slug().
+fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for c in name.chars() {
+        let lc = c.to_ascii_lowercase(); // lowercases ASCII A-Z only; leaves others as-is
+        if lc.is_ascii_alphanumeric() {
+            out.push(lc);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-'); // collapse any run of non-[a-z0-9] to a single dash
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Launch dir for a NEW session in this category: the path of the category's
+/// configured `root` (v2 — `derive()` sets `root` on every category). Falls back to
+/// the legacy `scope`→workRoot/personalRoot when the root can't be resolved (v1
+/// configs), then to home. Keeps a moved-to-a-custom-root category launching from
+/// the right place.
+fn category_root_dir(cfg: &serde_json::Value, cat_def: &serde_json::Value) -> String {
+    let home = cfg.get("home").and_then(serde_json::Value::as_str).unwrap_or("/");
+    // v2: resolve the category's root name → its path in cfg.roots.
+    if let Some(root_name) = cat_def.get("root").and_then(serde_json::Value::as_str) {
+        if let Some(roots) = cfg.get("roots").and_then(serde_json::Value::as_array) {
+            if let Some(path) = roots
+                .iter()
+                .find(|r| r.get("name").and_then(serde_json::Value::as_str) == Some(root_name))
+                .and_then(|r| r.get("path").and_then(serde_json::Value::as_str))
+            {
+                return path.to_string();
+            }
+        }
+    }
+    // v1 fallback: scope → workRoot / personalRoot.
+    let scope = cat_def.get("scope").and_then(serde_json::Value::as_str).unwrap_or("work");
+    let root_key = if scope == "personal" { "personalRoot" } else { "workRoot" };
+    cfg.get(root_key).and_then(serde_json::Value::as_str).unwrap_or(home).to_string()
+}
+
+/// Reopen a closed/archived session: launch `claude` + the `/restart-session` skill, which
 /// reloads the session's notes into a fresh session and re-registers it as active
 /// (un-archiving it). Launcher only — the app writes nothing (ADR-001/ADR-012).
-/// Distinct from resume: `/restart` reloads the notes summary, not the raw transcript,
+/// Distinct from resume: `/restart-session` reloads the notes summary, not the raw transcript,
 /// so it works for sessions with no recorded sessionId (e.g. "to fill").
 #[tauri::command]
 fn restore_session(slug: String, session_id: String) -> Result<(), String> {
@@ -269,23 +372,98 @@ fn restore_session(slug: String, session_id: String) -> Result<(), String> {
     {
         return Err("invalid sessionId".into());
     }
-    // cd into the session's launch dir (so /restart can check out its branch),
-    // resolved from the transcript; fall back to home.
-    let dir = if session_id.is_empty() {
-        None
-    } else {
-        reader::resolve_session_cwd(&session_id)
-    }
-    .unwrap_or_else(|| config::home().to_string_lossy().into_owned());
+    // cd into the session's launch dir so /restart-session lands in the right place.
+    // Prefer the transcript's launch cwd; for closed/archived sessions (no transcript)
+    // fall back to the session's SPACE root resolved from its notes.md location — NOT
+    // $HOME, so a Work session restarts in Work. $HOME only if even that can't be found.
+    let dir = if session_id.is_empty() { None } else { reader::resolve_session_cwd(&session_id) }
+        .or_else(|| reader::resolve_slug_cwd(&slug))
+        .unwrap_or_else(|| config::home().to_string_lossy().into_owned());
 
-    let prompt = format!("/restart {slug}");
+    let prompt = format!("/restart-session {slug}");
     let cmd = format!(
         "cd {} && claude --model {} {}",
         pty::shell_quote(&dir),
         pty::shell_quote(pty::CLAUDE_MODEL),
         pty::shell_quote(&prompt),
     );
-    launch_in_terminal(&cmd)
+    terminal::launch_in_terminal(&cmd)
+}
+
+/// Import (adopt) an existing Claude Code session into management: `--resume` it and
+/// run the `/import-session` skill so it gets a notes.md + registration. The app only launches;
+/// the skill does the writing (ADR-012). cwd = the session's launch dir (where
+/// `--resume` must run). Category must be one the user configured.
+#[tauri::command(async)]
+fn import_session(session_id: String, category: String, name: String, root: String, embedded: bool) -> Result<serde_json::Value, String> {
+    if session_id.is_empty()
+        || !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("invalid sessionId".into());
+    }
+    let category = category.trim().to_uppercase();
+    if !is_safe_category(&category) {
+        return Err("invalid category".into());
+    }
+    let cfg = config::load();
+    let known = cfg.get("categories").and_then(serde_json::Value::as_array).is_some_and(|arr| {
+        arr.iter().any(|c| c.get("name").and_then(serde_json::Value::as_str) == Some(&category))
+    });
+    if !known {
+        return Err("unknown category — add it in Settings first".into());
+    }
+    // Optional space (root): which space the imported session's notes.md lands under,
+    // for a category that exists in several. Must be a declared root + a safe token (it
+    // rides the /import-session prompt). Mirrors start_session.
+    let want_root = root.trim();
+    if !want_root.is_empty() {
+        let known_root = cfg.get("roots").and_then(serde_json::Value::as_array).is_some_and(|rs| {
+            rs.iter().any(|r| r.get("name").and_then(serde_json::Value::as_str) == Some(want_root))
+        });
+        let safe = want_root.len() <= 30
+            && want_root.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !known_root || !safe {
+            return Err("invalid space".into());
+        }
+    }
+    // Same safe-name set as /start-session (no shell / YAML-breaking chars); may be empty.
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || "-_.,'()".contains(*c))
+        .collect();
+    let safe_name = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let safe_name: String = safe_name.chars().take(120).collect::<String>().trim().to_string();
+
+    let dir = reader::resolve_session_cwd(&session_id)
+        .unwrap_or_else(|| config::home().to_string_lossy().into_owned());
+    let mut prompt = if safe_name.is_empty() {
+        format!("/import-session {category}")
+    } else {
+        format!("/import-session {category} {safe_name}")
+    };
+    if !want_root.is_empty() {
+        prompt.push_str(&format!(" --root {want_root}"));
+    }
+    // --permission-mode auto: /import-session must WRITE the notes.md + register the
+    // session; plan mode blocks that (same wall +New hit). Force a writable mode on the
+    // resumed session so the adoption goes through. Resume cwd stays the session's own
+    // dir (claude --resume keys by directory); the space only decides where notes land.
+    let cmd = format!(
+        "cd {} && claude --resume {} --model {} --permission-mode auto {}",
+        pty::shell_quote(&dir),
+        pty::shell_quote(&session_id),
+        pty::shell_quote(pty::CLAUDE_MODEL),
+        pty::shell_quote(&prompt),
+    );
+    if embedded {
+        // Embedded: the dashboard runs this in an in-app pty (not iTerm). The session's
+        // real id is already known (it's what we --resume), so the renderer keys the pane
+        // by it → it links to the card via the normal sessionId reveal, no re-key needed.
+        return Ok(serde_json::json!({ "command": cmd }));
+    }
+    terminal::launch_in_terminal(&cmd)?;
+    Ok(serde_json::json!({}))
 }
 
 /// True for a project-key ticket like `ABC-123` (letter, alnum*, dash, digits).
@@ -341,14 +519,11 @@ fn detach_session(app: tauri::AppHandle, key: String) -> Result<(), String> {
         return Ok(());
     }
     let url = format!("detail.html?key={}", percent_encode(&key));
-    #[allow(unused_mut)]
-    let mut builder = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
+    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
         .title("")
         .inner_size(560.0, 720.0)
-        .min_inner_size(360.0, 420.0);
-    #[cfg(target_os = "macos")]
-    let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay);
-    builder
+        .min_inner_size(360.0, 420.0)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
         .build()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -362,6 +537,21 @@ fn set_always_on_top(window: tauri::WebviewWindow, flag: bool) -> bool {
     flag
 }
 
+/// Match the native window background to the active theme, so a window RESIZE doesn't
+/// briefly flash the OS default (white) at the growing edge before the dark webview
+/// repaints. On macOS this sets the NSWindow layer (the webview layer is a no-op there) —
+/// exactly the layer drawn during a live resize. Called from applyTheme() at boot + on
+/// every theme toggle. Colours mirror `--bg` in style.css.
+#[tauri::command]
+fn set_window_bg(window: tauri::WebviewWindow, dark: bool) {
+    let c = if dark {
+        tauri::window::Color(28, 28, 30, 255)
+    } else {
+        tauri::window::Color(245, 245, 247, 255)
+    };
+    let _ = window.set_background_color(Some(c));
+}
+
 /// Write `body` to `path` atomically (tmp + rename), so a crash never leaves a
 /// half-written session file.
 fn atomic_write(path: &std::path::Path, body: &str) -> Result<(), String> {
@@ -371,8 +561,10 @@ fn atomic_write(path: &std::path::Path, body: &str) -> Result<(), String> {
 }
 
 /// Resolve a notes.md path the app is allowed to WRITE: a real `notes.md` file
-/// confined under a configured root (workRoot / personalRoot). Shared by the two
-/// source-of-truth writes (archive + pr_link) so the confinement rule lives once.
+/// confined under a configured root. Shared by the two source-of-truth writes
+/// (archive + pr_link) so the confinement rule lives once. Checks EVERY configured
+/// root — the v2 `roots` list plus the legacy workRoot/personalRoot — so a session
+/// under a custom root isn't wrongly rejected.
 fn notes_md_under_root(notes_path: &str) -> Result<std::path::PathBuf, String> {
     if notes_path.starts_with('-') {
         return Err("invalid path".into());
@@ -384,10 +576,24 @@ fn notes_md_under_root(notes_path: &str) -> Result<std::path::PathBuf, String> {
         return Err("not a notes.md file".into());
     }
     let cfg = config::load();
-    let under_root = ["workRoot", "personalRoot"].iter().any(|k| {
-        cfg.get(*k)
-            .and_then(serde_json::Value::as_str)
-            .and_then(|r| std::path::Path::new(r).canonicalize().ok())
+    // Candidate root paths: every entry in the v2 `roots` list + the legacy keys.
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(arr) = cfg.get("roots").and_then(serde_json::Value::as_array) {
+        for r in arr {
+            if let Some(p) = r.get("path").and_then(serde_json::Value::as_str) {
+                roots.push(p.to_string());
+            }
+        }
+    }
+    for k in ["workRoot", "personalRoot"] {
+        if let Some(p) = cfg.get(k).and_then(serde_json::Value::as_str) {
+            roots.push(p.to_string());
+        }
+    }
+    let under_root = roots.iter().any(|r| {
+        std::path::Path::new(r)
+            .canonicalize()
+            .ok()
             .map(|root| abs.starts_with(&root))
             .unwrap_or(false)
     });
@@ -399,7 +605,7 @@ fn notes_md_under_root(notes_path: &str) -> Result<std::path::PathBuf, String> {
 
 /// A GitHub pull-request URL: `https://github.com/<owner>/<repo>/pull/<number>`,
 /// optionally followed by `/…`, `#…` or `?…`. No whitespace (also keeps it safe to
-/// embed in the /start shell command, which we shell-quote anyway).
+/// embed in the /start-session shell command, which we shell-quote anyway).
 fn is_pr_url(url: &str) -> bool {
     if url.chars().any(|c| c.is_whitespace()) {
         return false;
@@ -444,7 +650,7 @@ fn set_pr_link_in_frontmatter(content: &str, url: &str) -> String {
 }
 
 /// Append an ARCHIVED bullet at the end of the `## Session history` section
-/// (creating the section if absent). Pure + unit-tested — mirrors what /archive
+/// (creating the section if absent). Pure + unit-tested — mirrors what /archive-session
 /// writes. The dashboard classifies a session as Archived from any history line
 /// containing "ARCHIVED" (reader.rs::session_history_info).
 fn stamp_archived(content: &str, line: &str) -> String {
@@ -465,9 +671,32 @@ fn stamp_archived(content: &str, line: &str) -> String {
     }
 }
 
+/// Drop any active-sessions.json entry pointing at this notes.md (atomic, rewritten
+/// only when something changed). Matches the path both as sent and canonicalized — the
+/// registry may store either form. Shared by archive_session and delete_session.
+fn remove_from_active_sessions(notes_path: &str, abs: &std::path::Path) -> Result<(), String> {
+    let active = config::home().join(".claude").join("active-sessions.json");
+    if let Ok(s) = std::fs::read_to_string(&active) {
+        if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&s) {
+            let canon = abs.to_string_lossy();
+            let before = map.len();
+            map.retain(|_, v| {
+                let np = v.get("notes_path").and_then(serde_json::Value::as_str);
+                np != Some(notes_path) && np != Some(canon.as_ref())
+            });
+            if map.len() != before {
+                let body = serde_json::to_string_pretty(&serde_json::Value::Object(map))
+                    .map_err(|e| e.to_string())?;
+                atomic_write(&active, &body)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Archive a session FROM THE DASHBOARD (ADR-013 — the app's one source-of-truth
 /// write, a deliberate derogation from ADR-001): stamps ARCHIVED into notes.md and
-/// drops the session from active-sessions.json. Mirrors the /archive skill. Writes
+/// drops the session from active-sessions.json. Mirrors the /archive-session skill. Writes
 /// are atomic and confined to a real notes.md under a configured root.
 #[tauri::command(async)]
 fn archive_session(notes_path: String) -> Result<(), String> {
@@ -485,24 +714,8 @@ fn archive_session(notes_path: String) -> Result<(), String> {
     let line = format!("- {date} | ARCHIVED | archived from the dashboard");
     atomic_write(&abs, &stamp_archived(&content, &line))?;
 
-    // 2) Drop matching entries from active-sessions.json (atomic). Match the path
-    // both as sent and canonicalized (the registry may store either form).
-    let active = config::home().join(".claude").join("active-sessions.json");
-    if let Ok(s) = std::fs::read_to_string(&active) {
-        if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&s) {
-            let canon = abs.to_string_lossy();
-            let before = map.len();
-            map.retain(|_, v| {
-                let np = v.get("notes_path").and_then(serde_json::Value::as_str);
-                np != Some(notes_path.as_str()) && np != Some(canon.as_ref())
-            });
-            if map.len() != before {
-                let body = serde_json::to_string_pretty(&serde_json::Value::Object(map))
-                    .map_err(|e| e.to_string())?;
-                atomic_write(&active, &body)?;
-            }
-        }
-    }
+    // 2) Drop matching entries from active-sessions.json (atomic).
+    remove_from_active_sessions(&notes_path, &abs)?;
     Ok(())
 }
 
@@ -524,22 +737,7 @@ fn delete_session(notes_path: String) -> Result<(), String> {
     trash::delete(dir).map_err(|e| e.to_string())?;
 
     // Defensive: drop any active-sessions.json entry pointing at this notes.md.
-    let active = config::home().join(".claude").join("active-sessions.json");
-    if let Ok(s) = std::fs::read_to_string(&active) {
-        if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&s) {
-            let canon = abs.to_string_lossy();
-            let before = map.len();
-            map.retain(|_, v| {
-                let np = v.get("notes_path").and_then(serde_json::Value::as_str);
-                np != Some(notes_path.as_str()) && np != Some(canon.as_ref())
-            });
-            if map.len() != before {
-                let body = serde_json::to_string_pretty(&serde_json::Value::Object(map))
-                    .map_err(|e| e.to_string())?;
-                atomic_write(&active, &body)?;
-            }
-        }
-    }
+    remove_from_active_sessions(&notes_path, &abs)?;
     Ok(())
 }
 
@@ -667,6 +865,12 @@ pub fn run() {
                     }
                 }
             }
+            // Paint the window dark from the first frame (the default theme), so the
+            // initial paint + any resize before the renderer's applyTheme() runs doesn't
+            // flash the OS-default white. applyTheme() corrects it if the saved theme is light.
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_background_color(Some(tauri::window::Color(28, 28, 30, 255)));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -675,13 +879,16 @@ pub fn run() {
             reader::get_sessions,
             reader::get_historical_sessions,
             reader::get_historical_sessions_all,
+            reader::discover_sessions,
             open_external,
             open_path,
             open_in_terminal,
             start_session,
             restore_session,
+            import_session,
             detach_session,
             set_always_on_top,
+            set_window_bg,
             pick_directory,
             pick_directories,
             export_settings,
@@ -710,9 +917,43 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_pr_url, is_safe_branch, is_safe_category, is_ticket, percent_encode,
-        set_pr_link_in_frontmatter, stamp_archived,
+        category_root_dir, is_pr_url, is_safe_branch, is_safe_category, is_ticket, percent_encode,
+        set_pr_link_in_frontmatter, slugify, stamp_archived,
     };
+    use serde_json::json;
+
+    #[test]
+    fn slugify_is_byte_faithful_to_the_skill() {
+        // Mirrors the skill's slug(): tr lower + sed 's/[^a-z0-9]+/-/g; trim -'.
+        assert_eq!(slugify("Hello World"), "hello-world");
+        assert_eq!(slugify("  spaced  out  "), "spaced-out"); // runs collapse, ends trimmed
+        assert_eq!(slugify("UPPER_case-123"), "upper-case-123");
+        assert_eq!(slugify("Fix (bug) 2"), "fix-bug-2");
+        // ASCII-only, like `sed` in the C locale: non-ASCII becomes a dash, NOT kept.
+        // A Unicode-aware port (char::is_alphanumeric) would wrongly keep 'é' → "café".
+        assert_eq!(slugify("My Café Session"), "my-caf-session");
+        assert_eq!(slugify("réseau"), "r-seau");
+        assert_eq!(slugify(""), "");
+        assert_eq!(slugify("---"), "");
+    }
+
+    #[test]
+    fn category_root_dir_resolves_v2_root_then_falls_back_to_scope() {
+        let cfg = json!({
+            "home": "/home/u",
+            "workRoot": "/w", "personalRoot": "/p",
+            "roots": [{"name":"Work","path":"/w"},{"name":"Perso","path":"/p"},{"name":"Clients","path":"/c"}],
+        });
+        // v2: launch dir = the category's named root path.
+        assert_eq!(category_root_dir(&cfg, &json!({"name":"X","root":"Clients"})), "/c");
+        assert_eq!(category_root_dir(&cfg, &json!({"name":"X","root":"Perso"})), "/p");
+        // Unknown root name → v1 scope fallback (work).
+        assert_eq!(category_root_dir(&cfg, &json!({"name":"X","root":"Ghost","scope":"work"})), "/w");
+        // No root field at all (v1) → scope fallback.
+        assert_eq!(category_root_dir(&cfg, &json!({"name":"X","scope":"personal"})), "/p");
+        // No root, no scope → defaults to work root.
+        assert_eq!(category_root_dir(&cfg, &json!({"name":"X"})), "/w");
+    }
 
     #[test]
     fn percent_encode_handles_multibyte_and_reserved() {

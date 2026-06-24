@@ -8,6 +8,30 @@ const activeCatFilters = new Set()  // empty = show all categories
 const filterCategories = () => window.CSMCategories.order()
 const POLL_INTERVAL = 5000
 
+// Root (space) names from config: v2 `roots`, else migrate the legacy two roots to
+// Work/Perso. Exposed so ui.js/board.js can order their space sections.
+function configRoots() {
+  const cfg = window.CSM_CONFIG || {}
+  if (Array.isArray(cfg.roots) && cfg.roots.length) {
+    return cfg.roots.map(r => r && r.name).filter(Boolean)
+  }
+  const out = []
+  if (cfg.workRoot) out.push('Work')
+  if (cfg.personalRoot) out.push('Perso')
+  return out
+}
+// More than one space configured ⇒ the list + cards group into space sections and the
+// board shows its own space selector. A single space ⇒ no space chrome at all.
+window.multiSpace = () => configRoots().length > 1
+// Distinct category names for the filter popover (a name living in 2 spaces → one entry).
+function rootCategoryNames() { return [...new Set(filterCategories())] }
+
+// Active space filter — the ⚲ Filter popover's Spaces section (shown when >1 space).
+// Empty = all spaces. The list/cards also group by space sections; the board (flat)
+// relies on this filter for space scoping. window.passesSpaceFilter reads it (board).
+const activeSpaceFilters = new Set()
+window.passesSpaceFilter = (root) => activeSpaceFilters.size === 0 || root == null || activeSpaceFilters.has(root)
+
 // Pinned sessions float to the top. Capped (a grid screenful) and persisted
 // locally — these are app prefs, not session state, so no ~/.claude writes.
 const PIN_LIMIT = 8
@@ -45,6 +69,9 @@ window.applyTheme = (theme) => {
   const t = theme === 'light' ? 'light' : 'dark'
   document.documentElement.dataset.theme = t
   try { localStorage.setItem('csm.theme', t) } catch { /* ignore */ }
+  // Keep the native window background in sync so a resize doesn't flash white (dark theme)
+  // — or dark (light theme) — at the growing edge before the webview repaints.
+  if (window.api && window.api.setWindowBg) window.api.setWindowBg(t === 'dark')
 }
 // Pick legible text (black vs white) for a solid accent-filled element, by perceived
 // luminance. Lets a light accent (cyan, mauve…) keep readable CTA text without having
@@ -131,74 +158,137 @@ window.setKey = (action, key) => {
 window.setKeys = (map) => { try { localStorage.setItem('csm.keys', JSON.stringify(map || {})) } catch { /* ignore */ } }
 window.resetKeys = () => { try { localStorage.removeItem('csm.keys') } catch { /* ignore */ } }
 
+// Does a session match a free-text query across its name/ticket/category/goal/path/branch?
+function matchesSearch(s, query) {
+  if (!query) return true
+  const q = query.toLowerCase()
+  return (
+    (s.name || '').toLowerCase().includes(q) ||
+    (s.ticket || '').toLowerCase().includes(q) ||
+    (s.category || '').toLowerCase().includes(q) ||
+    (s.goal || '').toLowerCase().includes(q) ||
+    (s.cwd || '').toLowerCase().includes(q) ||
+    (s.gitBranch || s.branch || '').toLowerCase().includes(q)
+  )
+}
 function filterSessions(list, query) {
   let out = list
-  // Category filter (empty set = all)
-  if (activeCatFilters.size > 0) {
-    out = out.filter(s => activeCatFilters.has(s.category || 'OTHER'))
-  }
-  if (query) {
-    const q = query.toLowerCase()
-    out = out.filter(s =>
-      (s.name || '').toLowerCase().includes(q) ||
-      (s.ticket || '').toLowerCase().includes(q) ||
-      (s.category || '').toLowerCase().includes(q) ||
-      (s.goal || '').toLowerCase().includes(q) ||
-      (s.cwd || '').toLowerCase().includes(q) ||
-      (s.gitBranch || s.branch || '').toLowerCase().includes(q)
-    )
-  }
+  if (activeSpaceFilters.size > 0) out = out.filter(s => window.passesSpaceFilter(s.root))
+  if (activeCatFilters.size > 0) out = out.filter(s => activeCatFilters.has(s.category || 'OTHER'))
+  if (query) out = out.filter(s => matchesSearch(s, query))
   return out
 }
-// Same category predicate, exposed for the board renderer (which filters its cards
-// directly rather than going through filterSessions). Empty set = everything passes.
+// Predicates exposed for the board renderer (which filters its cards directly rather
+// than going through filterSessions). Empty filter / empty query = everything passes.
 window.passesCatFilter = (cat) => activeCatFilters.size === 0 || activeCatFilters.has(cat || 'OTHER')
+window.passesSearch = (s) => matchesSearch(s, searchQuery)
+// Free-text match for arbitrary strings (board notes) against the current query.
+window.queryMatches = (text) => matchesSearch({ name: text || '' }, searchQuery)
 
+// Filter — a single "⚲ Filter" button per view bar that opens a checkbox popover
+// (Spaces + Categories). Replaces the old chip row + the board space selector.
+// activeCatFilters / activeSpaceFilters are the source of truth (filterSessions + board).
 function renderCategoryFilters() {
-  const chips = filterCategories().map(cat =>
-    `<button class="cat-chip ${activeCatFilters.has(cat) ? 'active' : ''}" data-cat-filter="${cat}" data-cat="${cat}">${cat}</button>`
-  ).join('')
+  const n = activeCatFilters.size + activeSpaceFilters.size
+  const btn = `<button class="filter-btn ${n ? 'active' : ''}" data-filter-open aria-label="Filter" title="Filter by space or category">⚲ <span class="btn-label">Filter</span>${n ? ` <span class="filter-count">${n}</span>` : ''}</button>`
   for (const id of ['cat-filter-list', 'cat-filter-cards', 'cat-filter-board']) {
     const el = document.getElementById(id)
-    if (el) el.innerHTML = chips
+    if (el) el.innerHTML = btn
   }
 }
 
-// +New root/scope: when both work & personal roots are configured, a Root toggle
-// lets the user pick which scope's categories to show (and thus which root the
-// session launches from — the category's scope drives that in start_session).
-let nsScope = 'work'
+function closeFilterMenu() {
+  const m = document.getElementById('filter-menu')
+  if (m) m.remove()
+  document.removeEventListener('mousedown', onFilterOutside, true)
+  document.removeEventListener('keydown', onFilterEsc, true)
+}
+function onFilterOutside(e) {
+  if (!e.target.closest('#filter-menu') && !e.target.closest('[data-filter-open]')) closeFilterMenu()
+}
+function onFilterEsc(e) { if (e.key === 'Escape') { e.preventDefault(); closeFilterMenu() } }
 
-// Category names for a given scope, from config (falls back to all if none match).
-function categoriesForScope(scope) {
+// Build the filter popover anchored under the clicked button. A Spaces section (when
+// >1 space) + a Categories section (deduped — a name in 2 spaces → one row). Toggling
+// updates activeSpaceFilters / activeCatFilters live.
+function openFilterMenu(anchor) {
+  if (document.getElementById('filter-menu')) { closeFilterMenu(); return }
+  const opt = (on, attr, label) =>
+    `<button class="filter-opt ${on ? 'on' : ''}" ${attr}><span class="filter-box"></span><span class="filter-opt-name">${label}</span></button>`
+  let spaceSection = ''
+  if (window.multiSpace && window.multiSpace()) {
+    const spaceRows = configRoots()
+      .map(sp => opt(activeSpaceFilters.has(sp), `data-filter-space="${escapeAttr(sp)}"`, sp)).join('')
+    spaceSection = `<div class="filter-menu-head">Spaces</div><div class="filter-menu-list">${spaceRows}</div>`
+  }
+  const catRows = rootCategoryNames()
+    .map(cat => opt(activeCatFilters.has(cat), `data-filter-cat="${escapeAttr(cat)}"`, cat)).join('')
+  const total = activeCatFilters.size + activeSpaceFilters.size
+  const clear = total
+    ? `<button class="filter-opt filter-clear" data-filter-clear>Clear (${total})</button>` : ''
+  const menu = document.createElement('div')
+  menu.id = 'filter-menu'
+  menu.className = 'filter-menu'
+  menu.innerHTML = `${spaceSection}<div class="filter-menu-head">Categories</div><div class="filter-menu-list">${catRows}</div>${clear}`
+  document.body.appendChild(menu)
+  const r = anchor.getBoundingClientRect()
+  menu.style.top = `${Math.round(r.bottom + 4)}px`
+  menu.style.left = `${Math.round(Math.max(8, Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)))}px`
+  setTimeout(() => {
+    document.addEventListener('mousedown', onFilterOutside, true)
+    document.addEventListener('keydown', onFilterEsc, true)
+  }, 0)
+}
+// Minimal attribute escaper (category names are validated tokens, but be safe).
+function escapeAttr(s) { return String(s).replace(/"/g, '&quot;').replace(/</g, '&lt;') }
+
+// +New: the selected space (a config root name). Both the category list AND the space
+// the session launches under derive from it.
+let nsRoot = ''
+// Distinct category names that live in a given space.
+function categoriesForRoot(rootName) {
   const cats = (window.CSM_CONFIG && window.CSM_CONFIG.categories) || []
-  const names = cats.filter(c => (c.scope || 'work') === scope).map(c => c.name)
-  return names.length ? names : filterCategories()
+  const names = cats
+    .filter(c => (c.root || (c.scope === 'personal' ? 'Perso' : 'Work')) === rootName)
+    .map(c => c.name)
+  return names.length ? [...new Set(names)] : filterCategories()
 }
 
-// Fill the +New modal's category dropdown from config (validated names, so
-// safe to interpolate). Shows the Root toggle only when both roots are set, and
-// filters categories to the selected scope.
+// Fill the +New modal's category dropdown from config (validated names, so safe to
+// interpolate). Shows the Space <select> only when >1 space exists, and filters the
+// categories to the selected space.
 function populateNewSessionCategories() {
   const sel = document.getElementById('ns-category')
   if (!sel) return
-  const cfg = window.CSM_CONFIG || {}
-  const bothRoots = !!(cfg.workRoot && cfg.personalRoot)
-  const scopeField = document.getElementById('ns-scope-field')
-  if (scopeField) scopeField.hidden = !bothRoots
-  const list = bothRoots ? categoriesForScope(nsScope) : filterCategories()
+  const spaces = configRoots()
+  const multi = spaces.length > 1
+  const field = document.getElementById('ns-space-field')
+  const spaceSel = document.getElementById('ns-space')
+  if (field) field.hidden = !multi
+  if (multi && spaceSel) {
+    if (!spaces.includes(nsRoot)) nsRoot = spaces[0]
+    spaceSel.innerHTML = spaces.map(s => `<option value="${s}">${s}</option>`).join('')
+    spaceSel.value = nsRoot
+  }
+  const list = multi ? categoriesForRoot(nsRoot) : filterCategories()
   sel.innerHTML = list.map(cat => `<option value="${cat}">${cat}</option>`).join('')
   syncPrField()   // selected category may have changed → toggle the PR field
 }
 
-function toggleCategoryFilter(cat) {
-  if (activeCatFilters.has(cat)) activeCatFilters.delete(cat)
-  else activeCatFilters.add(cat)
+function applyFilterChange() {
   selectedKey = null
   window._lastSelectedKey = null
   renderCategoryFilters()
   if (viewMode === 'board') { if (window.renderBoard) window.renderBoard() }
   else renderAll(filterSessions(sessions, searchQuery), selectedKey, activeTab, true)
+}
+function toggleCategoryFilter(cat) {
+  if (activeCatFilters.has(cat)) activeCatFilters.delete(cat); else activeCatFilters.add(cat)
+  applyFilterChange()
+}
+function toggleSpaceFilter(space) {
+  if (activeSpaceFilters.has(space)) activeSpaceFilters.delete(space); else activeSpaceFilters.add(space)
+  applyFilterChange()
 }
 
 let fetchInFlight = false
@@ -272,9 +362,16 @@ function selectSession(key) {
   // running in the background). Only "End session ✕" kills.
   if (changing) {
     const sel = selectedKey && sessions.find(s => sessionKey(s) === selectedKey)
-    const sid = sel && sel.sessionId
-    if (sid && window.hasLiveTerminal && window.hasLiveTerminal(sid)) {
-      window.openTerminalPane(sid, sel.cwd || '')
+    // A session has at most one live embedded pty, keyed by notesPath (embedded +New) OR
+    // sessionId (Resume/Restart). Prefer notesPath so a +New session reveals its terminal.
+    const has = window.hasLiveTerminal
+    const tkey = sel && has && (
+      (sel.notesPath && has(sel.notesPath)) ? sel.notesPath
+        : (sel.sessionId && has(sel.sessionId)) ? sel.sessionId
+          : null
+    )
+    if (tkey) {
+      window.openTerminalPane(tkey, sel.cwd || '')
     } else if (window.getTerminalVisible && window.getTerminalVisible()) {
       window.hideTerminalPane()
     }
@@ -348,6 +445,8 @@ function setViewMode(mode) {
   if (mode === 'board') {
     // Board is global; the terminal pane belongs to the detail panel (hidden here).
     if (window.getTerminalVisible && window.getTerminalVisible()) window.hideTerminalPane()
+    const bs = document.getElementById('board-search')   // reflect any active search
+    if (bs && bs.value !== searchQuery) bs.value = searchQuery
     if (window.renderBoard) window.renderBoard()     // columns now (don't wait on the fetch)
     if (window.refreshBoard) window.refreshBoard()   // then refresh card data from sessions
     return
@@ -368,25 +467,33 @@ function closeDrawer() {
 }
 
 // Search — both fields (sidebar + cards topbar) drive the same query
+const SEARCH_FIELD_IDS = ['search-field', 'cards-search', 'board-search']
 function onSearchInput(e) {
   searchQuery = e.target.value.trim()
   selectedKey = null
-  // keep the other field in sync
-  const other = e.target.id === 'search-field' ? 'cards-search' : 'search-field'
-  const otherEl = document.getElementById(other)
-  if (otherEl && otherEl.value !== e.target.value) otherEl.value = e.target.value
-  renderAll(filterSessions(sessions, searchQuery), selectedKey, activeTab, true)
+  // keep all three search fields (list / cards / board) in sync
+  for (const id of SEARCH_FIELD_IDS) {
+    const el = document.getElementById(id)
+    if (el && el !== e.target && el.value !== e.target.value) el.value = e.target.value
+  }
+  if (viewMode === 'board') { if (window.renderBoard) window.renderBoard() }
+  else renderAll(filterSessions(sessions, searchQuery), selectedKey, activeTab, true)
 }
-document.getElementById('search-field').addEventListener('input', onSearchInput)
-document.getElementById('cards-search').addEventListener('input', onSearchInput)
+SEARCH_FIELD_IDS.forEach(id => {
+  const el = document.getElementById(id)
+  if (el) el.addEventListener('input', onSearchInput)
+})
 
 // When an embedded terminal opens, it resumes the session — which makes a Closed
 // session live. Remember the session (so renderAll keeps its panel + terminal
 // alive across the Closed→Running migration) and flip the view to the Running tab,
 // keeping the session selected. The selection key (notesPath) is stable across
 // tabs, so once the resumed session registers in the running list it stays current.
-window.onTerminalOpened = (sessionId) => {
-  const s = sessions.find(x => x.sessionId === sessionId)
+window.onTerminalOpened = (key) => {
+  // `key` is a sessionId (Resume/Restart) or a notesPath (embedded +New). Match either —
+  // for a brand-new +New session not yet in the list, s is undefined and the synthetic
+  // _terminalSession seeded at submit stays put until the poll discovers the real one.
+  const s = sessions.find(x => x.sessionId === key || sessionKey(x) === key)
   if (s) window._terminalSession = s
   if (activeTab !== 'running') {
     activeTab = 'running'
@@ -500,6 +607,9 @@ document.getElementById('new-session-btn').addEventListener('click', () => {
   }
   hideNsError()
   populateNewSessionCategories()   // refresh (scope toggle + config may have changed)
+  // Render the Embedded/Terminal destination toggle reflecting the current pref.
+  const destEl = document.getElementById('ns-dest')
+  if (destEl && window.destinationToggle) destEl.innerHTML = window.destinationToggle()
   newSessionModal.showModal()
   document.getElementById('ns-name').focus()
 })
@@ -507,15 +617,14 @@ document.getElementById('ns-cancel').addEventListener('click', () => newSessionM
 // Category change → show/hide the REVIEW-only PR field.
 document.getElementById('ns-category').addEventListener('change', syncPrField)
 
-// Root toggle: switch scope → re-filter the category dropdown.
-document.querySelectorAll('.ns-scope-toggle [data-scope]').forEach(btn => {
-  btn.addEventListener('click', () => {
-    nsScope = btn.dataset.scope
-    document.querySelectorAll('.ns-scope-toggle [data-scope]').forEach(b =>
-      b.classList.toggle('active', b.dataset.scope === nsScope))
+// Space select: switch space → re-filter the category dropdown.
+{
+  const spaceSel = document.getElementById('ns-space')
+  if (spaceSel) spaceSel.addEventListener('change', () => {
+    nsRoot = spaceSel.value
     populateNewSessionCategories()
   })
-})
+}
 
 // Browse → native folder picker for the optional repo field (untouched on cancel).
 newSessionModal.addEventListener('click', async (e) => {
@@ -525,6 +634,156 @@ newSessionModal.addEventListener('click', async (e) => {
   if (!target || !window.api.pickDirectory) return
   const picked = await window.api.pickDirectory()
   if (picked) target.value = picked
+})
+
+// ── ＋Import: adopt an existing (unmanaged) Claude Code session ──
+const importModal = document.getElementById('import-modal')
+let importSelectedSid = null
+let importSessions = []
+let importRoot = ''   // the chosen space (config root name); '' until populated
+// Populate the category dropdown — filtered by the chosen space when >1 exists (mirrors
+// +New's populateNewSessionCategories). Shows the Space <select> only then. UNNAMED fallback.
+function populateImportCategories() {
+  const spaces = configRoots()
+  const multi = spaces.length > 1
+  const field = document.getElementById('import-space-field')
+  const spaceSel = document.getElementById('import-space')
+  if (field) field.hidden = !multi
+  if (multi && spaceSel) {
+    if (!spaces.includes(importRoot)) importRoot = spaces[0]
+    spaceSel.innerHTML = spaces.map(s => `<option value="${importEsc(s)}">${importEsc(s)}</option>`).join('')
+    spaceSel.value = importRoot
+  } else {
+    importRoot = ''
+  }
+  let cats = multi ? categoriesForRoot(importRoot) : filterCategories()
+  if (!cats.length) cats = ['UNNAMED']
+  document.getElementById('import-category').innerHTML = cats.map(c => `<option value="${importEsc(c)}">${importEsc(c)}</option>`).join('')
+}
+const importEsc = (s) => (s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+const showImportError = (m) => { const el = document.getElementById('import-error'); el.textContent = m; el.hidden = false }
+const hideImportError = () => { document.getElementById('import-error').hidden = true }
+// A pasted session ID (overrides the list selection). Light format check; the backend
+// validates for real. Returns '' when the field is empty or malformed.
+function importValidUid() {
+  const u = (document.getElementById('import-uid').value || '').trim()
+  return /^[A-Za-z0-9_-]+$/.test(u) ? u : ''
+}
+// Import is enabled when there's an effective session id — a pasted UID OR a selected row.
+function updateImportGo() {
+  document.getElementById('import-go').disabled = !(importValidUid() || importSelectedSid)
+}
+function renderImportList(query) {
+  const list = document.getElementById('import-list')
+  const q = (query || '').toLowerCase()
+  const rows = importSessions.filter(s => !q ||
+    (s.title || '').toLowerCase().includes(q) || (s.cwd || '').toLowerCase().includes(q) || (s.sessionId || '').toLowerCase().includes(q))
+  if (!rows.length) {
+    list.innerHTML = `<div class="import-empty">${importSessions.length ? 'No match.' : 'No unmanaged sessions found.'}</div>`
+    return
+  }
+  list.innerHTML = rows.map(s => {
+    const when = s.mtime ? formatTimestamp(new Date(s.mtime * 1000).toISOString()) : ''
+    const title = importEsc(s.title || '(untitled session)')
+    const cwd = importEsc(s.cwd || '')
+    // Full title + path in the native tooltip — the rows are ellipsis-truncated.
+    const tip = `${title}${cwd ? `\n${cwd}` : ''}`
+    return `<button type="button" class="import-row${s.sessionId === importSelectedSid ? ' selected' : ''}" data-import-sid="${importEsc(s.sessionId)}" data-title="${title}" title="${tip}">
+      <span class="import-row-title">${title}</span>
+      <span class="import-row-meta">${cwd}${when ? ' · ' + when : ''}</span>
+    </button>`
+  }).join('')
+}
+async function openImportModal() {
+  importSelectedSid = null
+  importSessions = []
+  document.getElementById('import-search').value = ''
+  document.getElementById('import-uid').value = ''
+  document.getElementById('import-name').value = ''
+  hideImportError()
+  populateImportCategories()
+  // Render the Embedded/Terminal destination toggle reflecting the current pref (like +New).
+  const destEl = document.getElementById('import-dest')
+  if (destEl && window.destinationToggle) destEl.innerHTML = window.destinationToggle()
+  const goBtn = document.getElementById('import-go')
+  goBtn.disabled = true
+  document.getElementById('import-list').innerHTML = '<div class="import-empty">Loading…</div>'
+  importModal.showModal()
+  try { importSessions = await window.api.discoverSessions() } catch (_) { importSessions = [] }
+  renderImportList('')
+}
+document.getElementById('import-session-btn').addEventListener('click', openImportModal)
+document.getElementById('import-cancel').addEventListener('click', () => importModal.close())
+// Escape closes the modal. The search field is type=search, which natively eats
+// Escape (to clear itself) before the dialog's own cancel — so close it explicitly.
+importModal.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); importModal.close() } })
+// Space select → re-filter the category dropdown (mirrors +New).
+{
+  const spaceSel = document.getElementById('import-space')
+  if (spaceSel) spaceSel.addEventListener('change', () => {
+    importRoot = spaceSel.value
+    populateImportCategories()
+  })
+}
+// Paste-a-session-ID field: a valid id enables Import even with no row selected (and
+// wins over the row when both are set — see the Import handler).
+document.getElementById('import-uid').addEventListener('input', () => { hideImportError(); updateImportGo() })
+document.getElementById('import-search').addEventListener('input', e => renderImportList(e.target.value))
+document.getElementById('import-list').addEventListener('click', (e) => {
+  const row = e.target.closest('[data-import-sid]')
+  if (!row) return
+  importSelectedSid = row.dataset.importSid
+  document.querySelectorAll('#import-list .import-row.selected').forEach(r => r.classList.remove('selected'))
+  row.classList.add('selected')
+  const nameEl = document.getElementById('import-name')
+  if (!nameEl.value.trim()) nameEl.value = (row.dataset.title || '').replace(/^\(untitled session\)$/, '').slice(0, 60)
+  hideImportError()
+  updateImportGo()
+})
+document.getElementById('import-go').addEventListener('click', async () => {
+  const sid = importValidUid() || importSelectedSid   // pasted ID wins over the selected row
+  if (!sid) return
+  const category = document.getElementById('import-category').value
+  const name = document.getElementById('import-name').value.trim()
+  // The space to import under: the chosen one (multi-space) else the only space.
+  const spaces = configRoots()
+  const space = spaces.length > 1 ? importRoot : (spaces[0] || '')
+  const embedded = !!(window.getOpenIn && window.getOpenIn() === 'embedded')
+  const goBtn = document.getElementById('import-go')
+  goBtn.disabled = true
+  // If the chosen category doesn't exist yet (the UNNAMED fallback, or a one-off),
+  // create it in the config first so the backend recognises it + scans its folder.
+  const cfg = window.CSM_CONFIG || {}
+  const existing = cfg.categories || []
+  if (!existing.some(c => c.name === category)) {
+    const newCat = { name: category, color: '#8a8f98' }
+    if (space) newCat.root = space
+    const next = { ...cfg, categories: [...existing, newCat] }
+    const w = await window.api.setConfig(next)
+    if (!w || !w.ok) { showImportError((w && w.error) || 'Could not create the category.'); goBtn.disabled = false; return }
+    if (window.reloadConfig) await window.reloadConfig()
+  }
+  const res = await window.api.importSession(sid, category, name, space, embedded)
+  if (!res || !res.ok) { showImportError((res && res.error) || 'Import failed.'); goBtn.disabled = false; return }
+  importModal.close()
+  if (embedded && res.command && window.openTerminalPane) {
+    // Adopt in the embedded terminal, keyed by the session's REAL id (already known). When
+    // /import-session registers it, the card carries this sessionId → it reveals THIS pty
+    // (the normal sessionId reveal), no re-key. The synthetic keeps the panel alive until
+    // the poll discovers the real session (renderAll re-resolves by sessionId).
+    window._terminalSession = {
+      sessionId: sid, name, category, cwd: '', status: 'busy', state: 'active',
+      notesPath: '', ticket: '', prLink: '', branch: '', gitBranch: '',
+      goal: '', lastActivity: '', lastActivityAt: '', updatedAt: '', startedAt: '', nextSteps: '',
+    }
+    selectedKey = sid
+    window._lastSelectedKey = sid
+    if (window.setViewMode && window.viewMode !== 'list') window.setViewMode('list')   // embedded lives in List
+    window.openTerminalPane(sid, '', '', res.command)
+  } else if (activeTab !== 'running') {
+    // External terminal: it resumes + becomes managed → shows up in Running on the next poll.
+    switchTab('running')
+  }
 })
 
 // Submit: validate, start (Rust pre-flights repo/branch), and ONLY close on
@@ -541,18 +800,56 @@ document.getElementById('new-session-form').addEventListener('submit', async (e)
   if (!name) { showNsError('Title is required.'); return }
   if (branch && !repo) { showNsError('Pick a repo for the branch to be checked out in.'); return }
   if (prLink && !isPrUrl(prLink)) { showNsError('PR link must be a GitHub PR URL (…/owner/repo/pull/123).'); return }
-  const res = await window.api.startSession({ category, name, ticket, repo, branch, prLink })
+  // Space the session launches under — only meaningful when >1 space (the picker is
+  // shown); empty otherwise, in which case start_session uses the category's own root.
+  const root = (configRoots().length > 1) ? nsRoot : ''
+  // Destination: shared sticky pref (csm.openIn, same toggle as Resume/Restart). NOTE the
+  // pref defaults to 'embedded', so +New now defaults to the in-app terminal — a change
+  // from its historical always-iTerm behaviour. The modal toggle shows the current pick.
+  // 'terminal' = external iTerm tab (the old behaviour).
+  const embedded = !!(window.getOpenIn && window.getOpenIn() === 'embedded')
+  const res = await window.api.startSession({ category, name, ticket, repo, branch, prLink, root, embedded })
   if (!res || !res.ok) {
     showNsError('Could not start: ' + ((res && res.error) || 'unknown error'))
     return
   }
   newSessionModal.close()
+  if (embedded && res.command && res.notesPath && window.openTerminalPane) {
+    // Run it in the embedded terminal, keyed by the notesPath the skill WILL create — which
+    // is the session's eventual sessionKey, so when the poll discovers it the card links to
+    // this same pty (no re-key; pty_spawn's guard blocks a double-client). Seed a synthetic
+    // _terminalSession so the panel survives until renderAll re-resolves it by key (notesPath).
+    window._terminalSession = {
+      notesPath: res.notesPath, name, category, root,
+      cwd: '', status: 'busy', state: 'active',
+      // safe-empty defaults: the synthetic feeds renderDetailPanel (which fills the visible
+      // header) until the ~5s poll discovers the real session and renderAll re-resolves it
+      // by key — so no field deref can throw in the gap.
+      sessionId: '', ticket: '', prLink: '', branch: '', gitBranch: '',
+      goal: '', lastActivity: '', lastActivityAt: '', updatedAt: '', startedAt: '', nextSteps: '',
+    }
+    if (window.setViewMode && window.viewMode !== 'list') window.setViewMode('list')   // embedded lives in List
+    selectedKey = res.notesPath
+    window._lastSelectedKey = res.notesPath
+    // openTerminalPane → onTerminalOpened flips to the Running tab WITHOUT nulling the
+    // selection (switchTab() would reset selectedKey, collapsing the panel — bug fixed).
+    window.openTerminalPane(res.notesPath, '', '', res.command)
+  }
 })
 
-// Category filter chips (delegated — chips are rebuilt on toggle)
+// Filter popover (delegated): open button, per-space + per-category toggle, clear-all.
 document.addEventListener('click', e => {
-  const chip = e.target.closest('.cat-chip[data-cat-filter]')
-  if (chip) toggleCategoryFilter(chip.dataset.catFilter)
+  const open = e.target.closest('[data-filter-open]')
+  if (open) { e.stopPropagation(); openFilterMenu(open); return }
+  const sp = e.target.closest('[data-filter-space]')
+  if (sp) { toggleSpaceFilter(sp.dataset.filterSpace); sp.classList.toggle('on'); return }
+  const opt = e.target.closest('[data-filter-cat]')
+  if (opt) { toggleCategoryFilter(opt.dataset.filterCat); opt.classList.toggle('on'); return }
+  const clear = e.target.closest('[data-filter-clear]')
+  if (clear) {
+    activeCatFilters.clear(); activeSpaceFilters.clear()
+    applyFilterChange(); closeFilterMenu()
+  }
 })
 
 // Scrim click closes the drawer
@@ -569,8 +866,9 @@ function isTypingTarget(el) {
 }
 function clearSearch() {
   searchQuery = ''
-  ;['search-field', 'cards-search'].forEach(id => { const el = document.getElementById(id); if (el) el.value = '' })
-  renderAll(filterSessions(sessions, searchQuery), selectedKey, activeTab, true)
+  SEARCH_FIELD_IDS.forEach(id => { const el = document.getElementById(id); if (el) el.value = '' })
+  if (viewMode === 'board') { if (window.renderBoard) window.renderBoard() }
+  else renderAll(filterSessions(sessions, searchQuery), selectedKey, activeTab, true)
 }
 // The visible session keys, in DOM/render order (respects groups, sort, filter).
 function visibleSessionKeys() {
@@ -619,7 +917,7 @@ document.addEventListener('keydown', (e) => {
     return key && (e.key === key || (e.key.length === 1 && key.length === 1 && e.key.toLowerCase() === key.toLowerCase()))
   }
   if (km('search')) {
-    const el = document.getElementById(viewMode === 'cards' ? 'cards-search' : 'search-field')
+    const el = document.getElementById(viewMode === 'cards' ? 'cards-search' : viewMode === 'board' ? 'board-search' : 'search-field')
     if (el) { el.focus(); el.select(); e.preventDefault() }
     return
   }
@@ -710,6 +1008,9 @@ async function seedTabCounts() {
 }
 
 async function boot() {
+  // Sync the native window background to the saved theme (the inline head script already
+  // set dataset.theme before first paint) so a resize never flashes the wrong colour.
+  if (window.api && window.api.setWindowBg && window.getTheme) window.api.setWindowBg(window.getTheme() === 'dark')
   try {
     window.CSM_CONFIG = await window.api.getConfig()
     if (window.applyCategoryColors) window.applyCategoryColors(window.CSM_CONFIG.colorMap)
@@ -717,7 +1018,7 @@ async function boot() {
     console.error('config load failed, using fallbacks:', err)
   }
   window.installDelegatedHandlers()           // one delegated click handler on <body>
-  renderCategoryFilters()                     // build the category filter chips (from config)
+  renderCategoryFilters()                     // build the ⚲ Filter button (from config)
   populateNewSessionCategories()              // fill the +New dropdown (from config)
   fetchAndRender(true)                        // initial → sort
   seedTabCounts()                             // fill ALL tab badges at launch (not just on visit)

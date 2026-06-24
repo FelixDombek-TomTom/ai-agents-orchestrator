@@ -20,6 +20,8 @@
     // All three lifecycle buckets ({stale, closed, archived}) from ONE backend scan —
     // for callers that need every bucket at once (badge seed, board index).
     getHistoricalAll: () => invoke('get_historical_sessions_all'),
+    // Unmanaged transcripts (no notes.md) for the "Import a session" picker.
+    discoverSessions: () => invoke('discover_sessions'),
     openExternal: (url) => invoke('open_external', { url }),
     openPath: (p) => invoke('open_path', { path: p }),
     openInTerminal: (cwd, sessionId) => invoke('open_in_terminal', { cwd: cwd || '', sessionId }),
@@ -29,8 +31,10 @@
       invoke('reveal_terminal', { pid: pid || 0 }).then(() => ({ ok: true })).catch((e) => ({ ok: false, error: String(e) })),
 
     // ── Embedded terminal (src-tauri/src/pty.rs) ──
-    ptySpawn: (sessionId, cwd, cols, rows, restartSlug) =>
-      invoke('pty_spawn', { sessionId, cwd, cols: cols || 0, rows: rows || 0, restartSlug: restartSlug || '' }),
+    // command (optional): a full shell command from start_session(embedded=true), run
+    // verbatim to CREATE a new session in this pty; sessionId is then its notesPath.
+    ptySpawn: (sessionId, cwd, cols, rows, restartSlug, command) =>
+      invoke('pty_spawn', { sessionId, cwd, cols: cols || 0, rows: rows || 0, restartSlug: restartSlug || '', command: command || '' }),
     ptyInput: (sessionId, data) => invoke('pty_input', { sessionId, data }),
     ptyResize: (sessionId, cols, rows) => invoke('pty_resize', { sessionId, cols, rows }),
     ptyKill: (sessionId) => invoke('pty_kill', { sessionId }),
@@ -38,12 +42,16 @@
     onPtyExit: (cb) => window.__TAURI__.event.listen('pty-exit', (e) => cb(e.payload.sessionId)),
 
     // ── New-session launcher (src-tauri/src/lib.rs) ──
-    startSession: ({ category, name, ticket, repo, branch, prLink } = {}) =>
+    // embedded=false (default): launches an external iTerm tab, returns { ok }.
+    // embedded=true: launches NOTHING — returns { ok, command, notesPath } so the renderer
+    // can run the command in an in-app pty keyed by notesPath.
+    startSession: ({ category, name, ticket, repo, branch, prLink, root, embedded } = {}) =>
       invoke('start_session', {
         category: category || '', name: name || '', ticket: ticket || '',
-        repo: repo || '', branch: branch || '', prLink: prLink || '',
+        repo: repo || '', branch: branch || '', prLink: prLink || '', root: root || '',
+        embedded: !!embedded,
       })
-        .then(() => ({ ok: true }))
+        .then((res) => ({ ok: true, ...(res || {}) }))
         .catch((e) => ({ ok: false, error: String(e) })),
 
     // ── Set / update / clear a REVIEW session's reviewed-PR link (notes.md frontmatter) ──
@@ -70,8 +78,18 @@
         .then(() => ({ ok: true }))
         .catch((e) => ({ ok: false, error: String(e) })),
 
+    // ── Import an existing (unmanaged) session: --resume it + run /import to adopt it ──
+    // root (optional): which space it lands under (when >1). embedded=true launches NOTHING
+    // and returns { ok, command } to run in an in-app pty; else it opens an external tab.
+    importSession: (sessionId, category, name, root, embedded) =>
+      invoke('import_session', { sessionId: sessionId || '', category: category || '', name: name || '', root: root || '', embedded: !!embedded })
+        .then((res) => ({ ok: true, ...(res || {}) }))
+        .catch((e) => ({ ok: false, error: String(e) })),
+
     // ── Detach into its own window + pin (src-tauri/src/lib.rs) ──
     detachSession: (key) => invoke('detach_session', { key }),
     setAlwaysOnTop: (flag) => invoke('set_always_on_top', { flag }).catch(() => false),
+    // Match the native window background to the theme (avoids a white flash on resize).
+    setWindowBg: (dark) => invoke('set_window_bg', { dark: !!dark }).catch(() => {}),
   }
 })()

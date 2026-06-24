@@ -1,5 +1,5 @@
 /* global XtermBundle */
-const { Terminal, FitAddon, WebLinksAddon, CanvasAddon } = XtermBundle
+const { Terminal, FitAddon, WebLinksAddon } = XtermBundle
 
 const terminals = new Map()  // sessionId → { term, fitAddon, div }
 let activeTerminalSession = null
@@ -88,7 +88,7 @@ window.api.onPtyExit((sessionId) => {
   }
 })
 
-function ensureTerminal(sessionId, restartSlug = '') {
+function ensureTerminal(sessionId, restartSlug = '', command = '') {
   if (terminals.has(sessionId)) return terminals.get(sessionId)
 
   const container = document.getElementById('detail-terminal-pane')
@@ -120,16 +120,18 @@ function ensureTerminal(sessionId, restartSlug = '') {
   // so FitAddon.fit() bails out (proposeDimensions returns undefined for a
   // zero cell width) and the terminal is stuck at its 80×24 default.
 
-  // Shift+Enter → insert a newline instead of submitting. We can't rely on a key
-  // escape: in iTerm Claude runs the kitty keyboard protocol (which xterm.js doesn't
-  // speak), so legacy key bytes (ESC+CR) no longer insert a newline here. Inject the
-  // newline as a *paste* via term.paste(): xterm wraps it in bracketed-paste markers
-  // (ESC[200~…ESC[201~) when Claude has paste mode on, and Claude inserts pasted
-  // newlines literally (multiline paste keeps its lines). Use '\n' (LF) — Claude
-  // treats a pasted CR ('\r') as submit, but LF as a line break.
+  // Shift+Enter → insert a newline instead of submitting. Two parts:
+  //  1) e.preventDefault(): returning false alone made xterm skip ITS handling but it
+  //     didn't preventDefault, so the browser still fired the Enter → a \r leaked through
+  //     and submitted (every injected sequence submitted because of this leak, even ones
+  //     with no \r). preventDefault on keydown kills that (and the keypress it spawns).
+  //  2) Send a bracketed paste of a literal LF — Claude inserts pasted newlines verbatim
+  //     (its multiline-paste behaviour), so this is a real line break, not a submit.
+  //     (NB: term.paste('\n') can't be used — it normalises \n → \r in its paste prep.)
   term.attachCustomKeyEventHandler(e => {
     if (e.type === 'keydown' && e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      term.paste('\n')
+      e.preventDefault()
+      window.api.ptyInput(sessionId, '\x1b[200~\n\x1b[201~')
       return false
     }
     return true
@@ -139,16 +141,33 @@ function ensureTerminal(sessionId, restartSlug = '') {
     window.api.ptyInput(sessionId, data)
   })
 
-  const entry = { term, fitAddon, div, rendererAddon: null, spawned: false, opened: false, restartSlug }
+  // Scroll fix: WKWebView + the canvas renderer intermittently stop honouring the
+  // viewport's native wheel-scroll until a drag-selection forces a render (the "stuck
+  // scroll" bug). Own the wheel deterministically via xterm's scrollLines API — capture
+  // phase + stopPropagation so xterm's own (flaky-here) handler can't also fire/double it.
+  // Accumulate sub-line pixel deltas so trackpads still feel smooth.
+  let wheelAcc = 0
+  div.addEventListener('wheel', (e) => {
+    const el = term.element
+    if (!el) return                                   // not opened yet
+    const cell = term.rows > 0 ? el.clientHeight / term.rows : 17   // exact px per row
+    wheelAcc += (e.deltaMode === 1 ? e.deltaY * cell : e.deltaY)    // lines vs pixels
+    const lines = Math.trunc(wheelAcc / cell)
+    if (lines) { term.scrollLines(lines); wheelAcc -= lines * cell }
+    e.preventDefault()
+    e.stopPropagation()
+  }, { passive: false, capture: true })
+
+  const entry = { term, fitAddon, div, rendererAddon: null, spawned: false, opened: false, restartSlug, command }
   terminals.set(sessionId, entry)
   return entry  // term.open + pty spawn happen in showTerminal, once the div is visible
 }
 
-function showTerminal(sessionId, cwd, restartSlug = '') {
+function showTerminal(sessionId, cwd, restartSlug = '', command = '') {
   document.querySelectorAll('.terminal-session-div').forEach(el => {
     el.style.display = 'none'
   })
-  const entry = ensureTerminal(sessionId, restartSlug)
+  const entry = ensureTerminal(sessionId, restartSlug, command)
   entry.div.style.display = 'flex'
   const fitSpawn = () => {
     if (!entry.opened) {
@@ -156,26 +175,18 @@ function showTerminal(sessionId, cwd, restartSlug = '') {
       // measures a real char-cell size and fit() can compute the right columns.
       entry.term.open(entry.div)
       entry.opened = true
-      // Renderer (MUST load after open() — the addon inspects term.element). Canvas
-      // rounds cell metrics to integer device pixels, fixing the DOM renderer's
-      // fractional-width glyph overlap in WKWebView on HiDPI. WebGL was tried but
-      // proved flaky in WKWebView (frozen canvas / broke WebLinksAddon cmd+click), so
-      // we stay on canvas. fontSize 12 already addresses the "bulky" look.
-      if (!entry.rendererAddon && CanvasAddon) {
-        try {
-          entry.rendererAddon = new CanvasAddon()
-          entry.term.loadAddon(entry.rendererAddon)
-        } catch (e) {
-          console.error('canvas renderer unavailable, staying on DOM renderer:', e)
-          entry.rendererAddon = null
-        }
-      }
+      // Renderer: xterm's default DOM renderer. The CanvasAddon renders crisper glyphs
+      // (integer-pixel cell metrics), but it PAUSES in WKWebView — it stops repainting
+      // until a redraw is forced (e.g. a drag-selection). That broke wheel-scroll (the
+      // position moved but the frozen canvas didn't show it) AND link hover/⌘-click (the
+      // link underline never repainted, so no link was "active" to open). The DOM renderer
+      // repaints on every change, so scroll + links work. (WebGL was even flakier here.)
     }
     entry.fitAddon.fit()
     if (!entry.spawned) {
       // Spawn at the measured size so the first render fills the width. A non-empty
       // restartSlug makes the pty run `/restart <slug>` instead of `--resume`.
-      window.api.ptySpawn(sessionId, cwd, entry.term.cols, entry.term.rows, entry.restartSlug)
+      window.api.ptySpawn(sessionId, cwd, entry.term.cols, entry.term.rows, entry.restartSlug, entry.command)
       entry.spawned = true
     } else {
       window.api.ptyResize(sessionId, entry.term.cols, entry.term.rows)
@@ -189,13 +200,13 @@ function showTerminal(sessionId, cwd, restartSlug = '') {
   activeTerminalSession = sessionId
 }
 
-function openTerminalPane(sessionId, cwd, restartSlug = '') {
+function openTerminalPane(sessionId, cwd, restartSlug = '', command = '') {
   const infoPane = document.getElementById('detail-info-pane')
   const termPane = document.getElementById('detail-terminal-pane')
   infoPane.style.display = 'none'
   termPane.style.display = 'flex'
   terminalVisible = true
-  showTerminal(sessionId, cwd, restartSlug)
+  showTerminal(sessionId, cwd, restartSlug, command)
   // Resuming makes the session live → let app.js remember it (so the panel
   // survives the Closed→Running migration) and flip the view to Running.
   if (window.onTerminalOpened) window.onTerminalOpened(sessionId)

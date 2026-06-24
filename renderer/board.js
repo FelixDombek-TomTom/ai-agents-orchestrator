@@ -33,9 +33,10 @@
   // parent's column (where a new note is created), `parent` the card key or group id.
   function attachedNotesHtml(parent, col, addLabel) {
     const notes = CSMBoard.notesFor(boardState, parent)
+    // No trash on an empty (in-creation) note — click away or Escape drops it.
     const rows = notes.map(n => `<div class="kb-cardnote">
       <span class="kb-cardnote-text" data-note-edit="${escapeHtml(n.id)}">${escapeHtml(n.text) || '<em>empty</em>'}</span>
-      <button class="kb-x" data-board-remove-note="${escapeHtml(n.id)}" title="Delete note">${ICON_TRASH}</button>
+      ${(n.text && n.text.trim()) ? `<button class="kb-x" data-board-remove-note="${escapeHtml(n.id)}" title="Delete note">${ICON_TRASH}</button>` : ''}
     </div>`).join('')
     return `<div class="kb-cardnotes">${rows}<button class="kb-add-cardnote" data-add-note-parent="${escapeHtml(parent)}" data-add-note-col="${escapeHtml(col || '')}">＋ ${escapeHtml(addLabel || 'note')}</button></div>`
   }
@@ -71,6 +72,8 @@
           ? `<button class="kb-chip kb-chip-ticket ticket-chip" data-url="${escapeHtml(tbase + s.ticket)}" data-tip="${escapeHtml(s.ticket)} · open ticket">${escapeHtml(s.ticket)}</button>`
           : `<span class="kb-chip kb-chip-ticket" title="${escapeHtml(s.ticket)}">${escapeHtml(s.ticket)}</span>`)
       : ''
+    // No per-card space chip on the board — the shared ⚲ Filter popover (Spaces
+    // section) scopes it instead.
     const chips = [
       s.category ? chip(s.category, { cat: true }) : '',
       ticketChip,
@@ -103,7 +106,7 @@
         <span class="kb-name kb-note-text" data-note-edit="${escapeHtml(note.id)}">${escapeHtml(note.text) || '<em>empty</em>'}</span>
         ${urgent ? '<span class="kb-badge urgent">⚡ urgent</span>' : ''}
         ${urgentBtn(note.id)}
-        <button class="kb-x" data-board-remove-note="${escapeHtml(note.id)}" title="Delete note">${ICON_TRASH}</button>
+        ${(note.text && note.text.trim()) ? `<button class="kb-x" data-board-remove-note="${escapeHtml(note.id)}" title="Delete note">${ICON_TRASH}</button>` : ''}
       </div>
     </div>`
   }
@@ -114,7 +117,15 @@
   function visible(it) {
     if (it.kind === 'session') {
       const s = (window._boardIndex || {})[it.id]
-      return !window.passesCatFilter || window.passesCatFilter(s ? s.category : null)
+      // Space + category filters come from the shared ⚲ Filter popover (Spaces section).
+      const spaceOk = !window.passesSpaceFilter || window.passesSpaceFilter(s ? s.root : null)
+      const catOk = !window.passesCatFilter || window.passesCatFilter(s ? s.category : null)
+      const searchOk = !window.passesSearch || !s || window.passesSearch(s)
+      return spaceOk && catOk && searchOk
+    }
+    if (it.kind === 'note') {
+      const n = boardState.notes.find((x) => x.id === it.id)
+      return !window.queryMatches || window.queryMatches(n ? n.text : '')
     }
     if (it.kind === 'group') return CSMBoard.orderedItems(boardState, 'g:' + it.id).some(visible)
     return true
@@ -198,52 +209,64 @@
     applyBoardFocus()   // re-apply the keyboard focus ring after a re-render
   }
 
-  // Inline note editing: swap the text span for an input, save on blur/Enter.
+  // Inline edit: swap a span for an input. Enter/blur commits, Escape cancels.
+  // commit(text) and cancel() each return the next board state, or null to just
+  // repaint (revert). NB: renderBoard() bails while an input is focused (the poll
+  // guard), so we blur the input BEFORE re-rendering — else a cancel wouldn't paint.
+  function inlineEdit(span, value, opts) {
+    const input = document.createElement('input')
+    input.className = opts.className || 'kb-note-input'
+    input.value = value
+    span.replaceWith(input)
+    input.focus()
+    if (opts.select) input.select()
+    let settled = false
+    const settle = (next) => {
+      if (settled) return
+      settled = true
+      if (document.activeElement === input) input.blur()
+      if (next) applyBoard(next)
+      else renderBoard()
+    }
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); settle(opts.commit(input.value)) }
+      else if (e.key === 'Escape') { e.preventDefault(); settle(opts.cancel()) }
+    })
+    input.addEventListener('blur', () => settle(opts.commit(input.value)))
+  }
+
+  // Inline note editing — empty text drops the note (no orphaned empties); Escape on
+  // a fresh empty note also drops it, on an existing one reverts.
   function startNoteEdit(span) {
     const id = span.dataset.noteEdit
     const current = (CSMBoard.load().notes.find(n => n.id === id) || {}).text || ''
-    const input = document.createElement('input')
-    input.className = 'kb-note-input'
-    input.value = current
-    span.replaceWith(input)
-    input.focus()
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); input.blur() }
-      if (e.key === 'Escape') renderBoard()
+    inlineEdit(span, current, {
+      className: 'kb-note-input',
+      commit: (t) => t.trim() ? CSMBoard.updateNote(CSMBoard.load(), id, t.trim()) : CSMBoard.removeNote(CSMBoard.load(), id),
+      cancel: () => current.trim() ? null : CSMBoard.removeNote(CSMBoard.load(), id),
     })
-    input.addEventListener('blur', () => applyBoard(CSMBoard.updateNote(CSMBoard.load(), id, input.value)), { once: true })
   }
 
-  // Inline column rename: swap the title span for an input.
+  // Inline column rename — empty keeps the old name.
   function startColumnRename(span) {
     const id = span.dataset.colRename
     const current = (CSMBoard.load().columns.find(c => c.id === id) || {}).name || ''
-    const input = document.createElement('input')
-    input.className = 'kb-col-name-input'
-    input.value = current
-    span.replaceWith(input)
-    input.focus(); input.select()
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); input.blur() }
-      if (e.key === 'Escape') renderBoard()
+    inlineEdit(span, current, {
+      className: 'kb-col-name-input', select: true,
+      commit: (t) => t.trim() ? CSMBoard.renameColumn(CSMBoard.load(), id, t.trim()) : null,
+      cancel: () => null,
     })
-    input.addEventListener('blur', () => applyBoard(CSMBoard.renameColumn(CSMBoard.load(), id, input.value)), { once: true })
   }
 
-  // Inline group rename: swap the group title span for an input.
+  // Inline group rename — empty keeps the old name.
   function startGroupRename(span) {
     const id = span.dataset.groupRename
     const current = (CSMBoard.load().groups.find(g => g.id === id) || {}).name || ''
-    const input = document.createElement('input')
-    input.className = 'kb-col-name-input'
-    input.value = current
-    span.replaceWith(input)
-    input.focus(); input.select()
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); input.blur() }
-      if (e.key === 'Escape') renderBoard()
+    inlineEdit(span, current, {
+      className: 'kb-col-name-input', select: true,
+      commit: (t) => t.trim() ? CSMBoard.renameGroup(CSMBoard.load(), id, t.trim()) : null,
+      cancel: () => null,
     })
-    input.addEventListener('blur', () => applyBoard(CSMBoard.renameGroup(CSMBoard.load(), id, input.value)), { once: true })
   }
 
   // Add-session picker: lists sessions not yet on the board; click places one in the column.
@@ -269,11 +292,35 @@
     menu.className = 'board-menu'
     menu.id = 'add-session-menu'
     menu.dataset.col = columnId   // so a re-click on this column's ＋ session toggles it closed
-    menu.innerHTML = `<div class="board-menu-head">Add a session</div>${items}`
+    const searchBox = entries.length
+      ? '<input class="board-menu-search" type="text" placeholder="Filter sessions…" spellcheck="false" autocomplete="off">'
+      : ''
+    menu.innerHTML = `<div class="board-menu-head">Add a session</div>${searchBox}<div class="board-menu-items">${items}</div>`
     document.body.appendChild(menu)
     const r = anchor.getBoundingClientRect()
     menu.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - menu.offsetWidth - 8))}px`
     menu.style.top = `${Math.min(r.bottom + 6, window.innerHeight - menu.offsetHeight - 8)}px`
+    // Type-to-filter: focus the box on open so you can search by keyboard immediately;
+    // Enter places the first still-visible match, Esc closes.
+    const search = menu.querySelector('.board-menu-search')
+    if (search) {
+      search.focus()
+      search.addEventListener('input', () => {
+        const q = search.value.trim().toLowerCase()
+        menu.querySelectorAll('.board-menu-item[data-add-place]').forEach((b) => {
+          const name = (b.querySelector('.board-menu-name')?.textContent || '').toLowerCase()
+          const cat = (b.querySelector('.board-menu-cat')?.textContent || '').toLowerCase()
+          b.style.display = !q || name.includes(q) || cat.includes(q) ? '' : 'none'
+        })
+      })
+      search.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); closeAddMenu(); return }
+        if (e.key === 'Enter') {
+          const first = [...menu.querySelectorAll('.board-menu-item[data-add-place]')].find((b) => b.style.display !== 'none')
+          if (first) { e.preventDefault(); applyBoard(CSMBoard.placeSession(CSMBoard.load(), first.dataset.addPlace, columnId)); closeAddMenu() }
+        }
+      })
+    }
     menu.addEventListener('click', (e) => {
       const it = e.target.closest('[data-add-place]')
       if (it) { applyBoard(CSMBoard.placeSession(CSMBoard.load(), it.dataset.addPlace, columnId)); closeAddMenu() }

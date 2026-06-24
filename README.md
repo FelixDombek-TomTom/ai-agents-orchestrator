@@ -8,16 +8,34 @@
 
 [![Live site](https://img.shields.io/badge/%F0%9F%8C%90%20Live%20site-visit-9b8cff?style=for-the-badge)](https://t-mercier.github.io/ai-agents-orchestrator/)
 
+[![Version](https://img.shields.io/badge/version-0.2.2--alpha-9b8cff)](CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/t-mercier/ai-agents-orchestrator/ci.yml?branch=master)](https://github.com/t-mercier/ai-agents-orchestrator/actions)
-[![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue.svg)](LICENSE)
+[![License: Source Available](https://img.shields.io/badge/license-Source%20Available-blue.svg)](LICENSE)
 [![macOS](https://img.shields.io/badge/macOS-13+-000000?style=flat&logo=apple)](https://www.apple.com/macos/)
 [![Made with Claude Code](https://img.shields.io/badge/Made%20with-Claude%20Code-000000)](https://claude.com/claude-code)
 
 </div>
 
+
 > AI coding sessions don't last minutes anymore. They last **days, weeks, sometimes entire projects** — each accumulating context, decisions, repositories, tasks and agents. Before long, you're juggling dozens of parallel workstreams.
 >
 > **AI Agents Orchestrator gives you a unified view of every session, across every project** — so you can stay focused instead of getting lost in the chaos.
+
+## Contents
+
+[What's new](#whats-new) · [The problem](#the-problem) · [Features](#features) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Session skills](#session-skills) · [Customization](#customization) · [FAQ](#faq) · [Security](#security) · [Tech stack](#tech-stack) · [Roadmap](#roadmap) · [Changelog](#changelog) · [Contributing](#contributing) · [License](#license)
+
+
+> [!NOTE]
+> ## What's new
+> Newest first — full history in the [changelog](CHANGELOG.md).
+>
+> - 🔌 **Import, upgraded** — adopt a session into a chosen **space** (not just Work/Personal), **paste a session ID** to grab one that isn't in the recent list, and open it in the **embedded** terminal or an external one — full parity with ＋New.
+> - ⌨️ **Start a new session in the embedded terminal** — ＋New gets the same **Embedded / Terminal** toggle as Resume/Restart, so a brand-new session can open in the built-in terminal instead of an external tab. New sessions launch in *auto* mode so they're ready to work.
+> - 🗂 **Spaces** — group categories under named spaces (*Work*, *Perso*, a client). List & Cards fold into collapsible **space sections**; the Board filters by space.
+> - ⚲ **Filter popover** — the category chip row became a single **⚲ Filter** button + checkbox menu (Spaces + Categories, one control across every view).
+> - 🧩 **Session skills renamed** to the `*-session` form (`/start-session`, `/close-session`…) — re-run `bash scripts/install.sh --force`.
+> - 📄 **Source-available licence** — free to use (incl. at work), no resale.
 
 ## The problem
 
@@ -31,10 +49,11 @@ Terminal tabs don't scale. You need mission control.
 - **Three views** — a grouped **List**, a full-width **Cards** grid, and a **Board** (kanban).
 - **Kanban board** — drag to reorder (insertion line), **drop a card onto another to group** them (named, collapsible), **attach notes** to a card or group, flag **urgent**, and add sessions from the board itself. Generative **column colours** (pick one seed → a harmonious set across however many columns you have), with each column tinting its own accent.
 - **In-context detail** — click any card to open a **slide-over** with the session's goal, last activity, branch, Jira / PR links, and one-click **Resume / Restart / terminal** — without leaving the view.
-- **Resume your way** — pick a session back up in the **built-in terminal** (in the app, xterm.js + portable-pty) *or* in **your own terminal** (iTerm / Terminal) — your choice. Detach the built-in one into its own always-on-top window if you like.
+- **Start & resume your way** — open a **new** session or pick an existing one back up in the **built-in terminal** (in the app, xterm.js + portable-pty) *or* in **your own terminal** (iTerm / Terminal) — your choice, one toggle. Detach the built-in one into its own always-on-top window if you like.
 - **Keyboard-first** — arrows / `j` `k` to navigate, `Enter` to launch, `/` to search, `1`–`3` for tabs, `←/→` to switch tabs, `v` for view, `b` for board. **Remap any of it** in Settings → Shortcuts.
 - **Looks & density** — curated colour "looks" (accent + a subtle surface ambiance), a custom accent, and Detailed / Compact / Minimal card density. Dark & light themes.
-- **Lifecycle tabs** — Running · Closed · Archived, with live **search** and **category filters**.
+- **Lifecycle tabs** — Running · Closed · Archived, with live **search** and a **⚲ Filter** popover (category checkboxes, one control across every view).
+- **Spaces** — group categories under multiple named spaces (e.g. *Work*, *Perso*, a client). **List & Cards** organise into collapsible **space sections** → category groups; the **Board** gets its own space filter next to its search; pinned / ⚡ waiting cards keep a small space tag. A single space configured ⇒ no space chrome at all.
 - **Backup** — export / import all your settings to a file (handy before a reinstall).
 
 ### Three ways to look at your work
@@ -95,6 +114,7 @@ The dashboard auto-discovers your sessions from `~/.claude`.
 cargo tauri build      # bundle in src-tauri/target/release/bundle/
 ```
 
+> [!NOTE]
 > Built unsigned for now — on first launch, right-click the app → **Open** to get past Gatekeeper. Signed/notarized releases come once it's out of alpha.
 
 ## Session skills
@@ -103,24 +123,30 @@ The launcher buttons (**＋ New**, **Resume**, **Restart**, **Archive**) drive a
 
 | Skill | What it does |
 |---|---|
-| `/start <CAT> <ticket> <name>` | Create a session workspace + `notes.md` under the category's folder, register it, sync the repo |
-| `/close` | Wrap up the session: summarise into `notes.md` + append a history entry tagged with the session id |
-| `/restart <slug>` | Reload a session's notes **and its recorded session id** into a fresh session (history stays linked) |
-| `/archive <slug>` | Mark a session archived (drops it from the active list) |
+| `/start-session <CAT> <ticket> <name>` | Create a session workspace + `notes.md` under the category's folder, register it, sync the repo |
+| `/close-session` | Wrap up the session: summarise into `notes.md` + append a history entry tagged with the session id |
+| `/restart-session <slug>` | Reload a session's notes **and its recorded session id** into a fresh session (history stays linked) |
+| `/archive-session <slug>` | Mark a session archived (drops it from the active list) |
 | `/rename-category <OLD> <NEW>` | Rename a category everywhere — moves the folder, re-tags notes, updates config |
 
 Categories, note locations and Obsidian vaults all come from your shared config, so the skills and the app stay in sync. The installer won't overwrite a customised skill unless you pass `--force`.
 
+> [!IMPORTANT]
+> **Updating from an earlier version?** This release makes the skills **root-aware** (they resolve a session's folder from its category's root, with the old work/personal layout still supported) and **fixes `/restart-session`** — its un-archive step used to over-match and could strip valid `notes.md` history lines. **Re-run the installer to pull the updated skills:**
+> ```bash
+> bash scripts/install.sh --force
+> ```
+
 ### Memory that beats compaction
 
-Long sessions force the assistant to **compact** its own history — silently dropping older context until it loses the thread. This app keeps what matters in `notes.md` on disk instead: `/close` records the goal, decisions and next steps **plus the session id**; `/restart` loads all of it — and that id — into a fresh conversation, so the chain back to the original is never broken. Need the literal transcript? `claude --resume <id>` replays it verbatim.
+Long sessions force the assistant to **compact** its own history — silently dropping older context until it loses the thread. This app keeps what matters in `notes.md` on disk instead: `/close-session` records the goal, decisions and next steps **plus the session id**; `/restart-session` loads all of it — and that id — into a fresh conversation, so the chain back to the original is never broken. Need the literal transcript? `claude --resume <id>` replays it verbatim.
 
 ```mermaid
 flowchart LR
-    S1(["Session 1<br/>you + Claude"]) -->|/close| N["notes.md<br/>goal · decisions · next steps<br/>+ session id"]
-    N -->|"/restart &lt;slug&gt;"| S2(["Session 2<br/>fresh chat,<br/>full context loaded"])
+    S1(["Session 1<br/>you + Claude"]) -->|/close-session| N["notes.md<br/>goal · decisions · next steps<br/>+ session id"]
+    N -->|"/restart-session &lt;slug&gt;"| S2(["Session 2<br/>fresh chat,<br/>briefed from the notes"])
     N -->|"claude --resume &lt;id&gt;"| R(["The exact original<br/>transcript, replayed"])
-    S2 -->|/close| N
+    S2 -->|/close-session| N
     classDef disk fill:#1e2230,stroke:#9b8cff,stroke-width:2px,color:#fff;
     class N disk;
 ```
@@ -135,21 +161,22 @@ Edit everything in the app's **Settings (⚙)** — categories & colours, scan r
 
 ```json
 {
-  "version": 1,
-  "workRoot": "~/work",
-  "personalRoot": "~",
+  "roots": [
+    { "name": "Work",  "path": "~/work" },
+    { "name": "Perso", "path": "~" }
+  ],
   "categories": [
-    { "name": "FEAT",   "color": "#7df0c0", "scope": "work" },
-    { "name": "BUG",    "color": "#ff9eb1", "scope": "work" },
-    { "name": "REVIEW", "color": "#d9a86e", "scope": "work" },
-    { "name": "PERSO",  "color": "#8fd9ff", "scope": "personal" }
+    { "name": "FEAT",   "color": "#7df0c0", "root": "Work" },
+    { "name": "BUG",    "color": "#ff9eb1", "root": "Work" },
+    { "name": "REVIEW", "color": "#d9a86e", "root": "Work" },
+    { "name": "PERSO",  "color": "#8fd9ff", "root": "Perso" }
   ],
   "obsidian": { "enabled": false, "workVaultPath": "", "personalVaultPath": "" },
   "ticketBaseUrl": ""
 }
 ```
 
-`scope: "work"` → the category folder lives under `workRoot`; `scope: "personal"` → under `personalRoot`.
+Each category names the **space** it lives under — the `root` key in the config (its folder is `<space path>/<CATEGORY>`), so the *same* category name can exist in several spaces, and the titlebar space selector scopes the view. *(Back-compat: the legacy `workRoot`/`personalRoot` + a category `scope` of `work`/`personal` are still read and auto-migrated to `Work`/`Perso` spaces, so existing configs keep working untouched.)*
 
 **Ticket tracking — any tracker, not just Jira.** `ticketBaseUrl` is just a URL prefix: the app appends each session's ticket ID to it to make the ID clickable. Point it at whatever you use:
 
@@ -161,6 +188,18 @@ Edit everything in the app's **Settings (⚙)** — categories & colours, scan r
 | Azure DevOps | `https://dev.azure.com/org/project/_workitems/edit/` |
 
 Leave it blank and ticket IDs simply show as a (non-clickable) tag. *(The legacy key `jiraBaseUrl` is still read for backward compatibility.)*
+
+## FAQ
+
+**Does it show all my sessions, or only ones started with `/start-session`?** Two sources, both automatic:
+
+- **Running** — *every live Claude Code session* on your machine shows up, managed or not. Unmanaged ones just carry less metadata (no goal/category/ticket) until you `/start-session` or `/restart-session` them.
+- **Closed / Archived / Stale** — these list **managed** sessions: ones with a `notes.md` under your category roots (created by `/start-session`). That `notes.md` is what gives the dashboard the goal, history, and lifecycle state.
+
+**Can I import my existing / older Claude sessions?** Live ones need nothing — they're already in **Running**. Past sessions that were never `/start-session`-ed have no `notes.md`, so they don't show in the historical tabs. To bring one under management, run `/restart-session <slug>` (or `/start-session`) for that work — it creates the `notes.md` and registers it. Setting your category **root dir** only tells the app *where* to scan for managed sessions; it doesn't ingest arbitrary `~/.claude` transcripts on its own.
+
+> [!TIP]
+> Auto-importing *any* past session (not just managed ones) isn't built yet — it's a great idea on the roadmap. Open an issue if you want it.
 
 ## Security
 
@@ -178,7 +217,7 @@ Leave it blank and ticket IDs simply show as a (non-clickable) tag. *(The legacy
 | UI | Vanilla JS — no framework (fast, simple, hackable) |
 | Terminal | xterm.js + portable-pty |
 | Backend | Rust (`config` · `reader` · `pty` · commands) |
-| Tests | Rust unit tests (34, `cargo test`) + Jest (56, renderer logic) |
+| Tests | Rust unit tests (47, `cargo test`) + Jest (56, renderer logic) |
 
 ## Roadmap
 
@@ -193,12 +232,16 @@ Leave it blank and ticket IDs simply show as a (non-clickable) tag. *(The legacy
 - [ ] Homebrew cask · auto-update
 - [ ] Optional Obsidian integration (auto-distil notes)
 
+## Changelog
+
+See [`CHANGELOG.md`](CHANGELOG.md) for notable changes ([Keep a Changelog](https://keepachangelog.com/) format).
+
 ## Contributing
 
 **Issues and suggestions are very welcome** — bug reports, feature ideas, rough edges. This is an opinionated, design-led project that I maintain solo, so I'm not taking outside code contributions for now (it keeps the UX coherent and the codebase cleanly mine). Open an issue and let's talk. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 
-**[PolyForm Noncommercial 1.0.0](LICENSE)** — free to use, modify, and share for any **non-commercial** purpose. Commercial use requires a separate licence; reach out if that's you.
+**[AI Agents Orchestrator Source Available License v1.0](LICENSE)** — free to download, use, and evaluate, including in the course of your professional work at a company. You **may not** resell it, redistribute it, deploy it organization-wide, offer it as a hosted/SaaS service, rebrand it, or distribute modified versions, without written permission. Source is available for transparency, learning, and contribution. Want to do more? Reach out.
 
 Built by an ADHD developer who loves parallel-tasking with Claude a little too much — for anyone juggling more parallel work than one brain can hold.

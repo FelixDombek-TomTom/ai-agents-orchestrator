@@ -1,15 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AI Agents Orchestrator",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "identifier": "com.aiagentsorchestrator.app",
   "build": {
-    "frontendDist": "../renderer",
-    "beforeDevCommand": "npm install --no-audit --no-fund && npm run build:xterm",
-    "beforeBuildCommand": "npm install --no-audit --no-fund && npm run build:xterm"
+    "frontendDist": "../renderer"
   },
   "app": {
     "withGlobalTauri": true,
+    "macOSPrivateApi": true,
     "windows": [
       {
         "title": "",
@@ -19,7 +18,8 @@
         "minHeight": 480,
         "resizable": true,
         "fullscreen": false,
-        "titleBarStyle": "Overlay"
+        "titleBarStyle": "Overlay",
+        "backgroundColor": "#1c1c1e"
       }
     ],
     "security": {

@@ -6,7 +6,7 @@ function applyCategoryColors(colorMap) {
   if (!colorMap) return
   const css = Object.entries(colorMap).map(([name, color]) => {
     const c = CSS.escape(name)
-    return `.session-card-cat[data-cat="${c}"],.category-name[data-cat="${c}"],.cat-chip.active[data-cat="${c}"]{color:${color}}`
+    return `.session-card-cat[data-cat="${c}"],.category-name[data-cat="${c}"]{color:${color}}`
   }).join('')
   let el = document.getElementById('cat-colors')
   if (!el) { el = document.createElement('style'); el.id = 'cat-colors'; document.head.appendChild(el) }
@@ -16,6 +16,8 @@ window.applyCategoryColors = applyCategoryColors
 
 // Persisted across re-renders — categories start expanded
 const collapsedCategories = new Set()
+// Same, for the space sections shown in All mode (list view groups by space → category).
+const collapsedSpaces = new Set()
 
 // Frozen sort order: rebuilt only on tab switch / search / manual refresh,
 // NOT on the 5s poll — so the list never reorders under the user's cursor.
@@ -83,6 +85,7 @@ function buildMetaRows(s, isHistorical) {
     (s.gitBranch || s.branch) ? metaRow('Branch', `🌿 ${escapeHtml(s.gitBranch || s.branch)}`) : '',
     !isHistorical && s.worktree ? metaRow('Worktree', pathLink(s.worktree, '🗂 ')) : '',
     s.category ? metaRow('Category', `${escapeHtml(s.category)}${s.ticket ? ` · ${escapeHtml(s.ticket)}` : ''}`) : '',
+    s.root ? metaRow('Space', escapeHtml(String(s.root))) : '',
     isHistorical && s.startedAt ? metaRow('Started', escapeHtml(s.startedAt)) : '',
     lastUpdate ? metaRow('Last update', escapeHtml(lastUpdate)) : '',
   ].filter(Boolean).join('')
@@ -172,26 +175,33 @@ function firstNextStep(nextSteps) {
 // (which return early → the card isn't also selected). Visible in detailed + compact
 // density, hidden in minimal (CSS). Returns '' when the session has none of the three.
 function cardIcons(s) {
-  const icons = [ticketPill(s.ticket), prPill(s.prLink), notesPill(s.notesPath)].filter(Boolean).join('')
+  // Ticket as a number label (consistent with the board); PR + notes stay as icons.
+  // (No space label anywhere — list/cards group into space sections, PINNED lives
+  // inside its space, and the board filters by space.)
+  const icons = [ticketChip(s.ticket), prPill(s.prLink), notesPill(s.notesPath)].filter(Boolean).join('')
   return icons ? `<div class="card-icons">${icons}</div>` : ''
+}
+
+// Status-derived render bits shared by the list + cards views: stale → grey dot +
+// "stale" badge; 'waiting' → a WAIT badge (the one state needing action — busy/idle
+// rely on the coloured dot alone, Tufte: no redundant ink); closed/archived →
+// greyed-white name via .historical (lighter than stale's fully-greyed).
+function statusBits(s) {
+  const stale = s.state === 'stale'
+  return {
+    dotClass: stale ? 'stale' : (s.status || 'idle'),
+    historical: (s.state === 'closed' || s.state === 'archived') ? 'historical' : '',
+    badge: stale
+      ? `<span class="list-card-badge stale">stale</span>`
+      : (s.status === 'waiting' ? `<span class="list-card-badge waiting">WAIT</span>` : ''),
+  }
 }
 
 function renderListCard(s, selectedKey, changed) {
   // Full text — CSS (ellipsis) clips to the panel width, so widening the panel reveals more.
   const preview = escapeHtml(s.lastActivity || s.goal || '')
   const next = firstNextStep(s.nextSteps)
-  // Only 'waiting' keeps a text badge (it's the one state needing action);
-  // for busy/idle the colored dot carries the meaning (Tufte: no redundant ink).
-  // Stale = open work whose terminal is gone (in the Running tab alongside active):
-  // grey dot + a "stale" badge so it reads as distinct from a live session.
-  const stale = s.state === 'stale'
-  const dotClass = stale ? 'stale' : (s.status || 'idle')
-  // Closed / archived: dim the name to a greyed white so it doesn't read as a live
-  // (bright-white) session — but lighter than stale (which is fully greyed).
-  const historical = (s.state === 'closed' || s.state === 'archived') ? 'historical' : ''
-  const badge = stale
-    ? `<span class="list-card-badge stale">stale</span>`
-    : (s.status === 'waiting' ? `<span class="list-card-badge waiting">WAIT</span>` : '')
+  const { dotClass, historical, badge } = statusBits(s)
   // Selection is keyed on sessionKey (unique per notes.md) — sessionId can be
   // null or duplicated across historical notes, which would select two cards at once.
   return `
@@ -200,14 +210,14 @@ function renderListCard(s, selectedKey, changed) {
       <div class="list-card-header">
         <span class="status-dot ${dotClass}"></span>
         <span class="list-card-name" title="${escapeHtml(s.name)}">${escapeHtml(displayName(s))}</span>
-        ${badge}
         ${archiveBtn(s)}
         ${deleteBtn(s)}
         ${pinBtn(s)}
       </div>
       ${preview ? `<div class="list-card-preview">${preview}</div>` : ''}
       ${next ? `<div class="list-card-next" title="Next: ${escapeHtml(next)}">↪ ${escapeHtml(truncate(next, 70))}</div>` : ''}
-      ${cardIcons(s)}
+      ${(() => { const icons = cardIcons(s)
+         return (icons || badge) ? `<div class="list-card-foot">${icons}${badge}</div>` : '' })()}
     </div>
   `
 }
@@ -227,6 +237,52 @@ function renderCategoryGroup(category, sessions, selectedKey, changedKeys) {
       </div>
     </div>
   `
+}
+
+// A space section: an expandable header wrapping that space's PINNED group (its own
+// pinned sessions, at the category level) + category groups. No per-card space labels —
+// the section header is the only space marker. Sessions with no space fall under "—".
+function renderSpaceSection(space, sessions, selectedKey, changedKeys) {
+  const collapsed = collapsedSpaces.has(space)
+  const active = hasBusy(sessions)
+  const pinned = sessions.filter(isPinnedSession).sort((a, b) => rankOf(a) - rankOf(b))
+  const rest = sessions.filter(s => !isPinnedSession(s))
+  // Pinned cards float to the very top of the space — no "PINNED" header, just the
+  // cards (the bookmark fill marks them as pinned).
+  const pinnedCards = pinned.length
+    ? `<div class="space-pinned">${pinned.map(s => renderListCard(s, selectedKey, changedKeys.has(sessionKey(s)))).join('')}</div>`
+    : ''
+  const inner = pinnedCards
+    + groupByCategory(rest)
+      .map(([cat, sess]) => renderCategoryGroup(cat, sess, selectedKey, changedKeys))
+      .join('')
+  return `
+    <div class="space-group">
+      <div class="space-header ${active ? 'has-active' : ''}" data-space="${escapeHtml(space)}">
+        <span class="space-chevron ${collapsed ? 'collapsed' : ''}">›</span>
+        <span class="space-name">${escapeHtml(space)}</span>
+        <span class="space-count">${sessions.length}</span>
+      </div>
+      <div class="space-sessions ${collapsed ? 'collapsed' : ''}">${inner}</div>
+    </div>
+  `
+}
+
+// Group sessions by space, ordered by the config's roots order ("—" for un-spaced last).
+function groupBySpace(sessions) {
+  const groups = {}
+  for (const s of sessions) {
+    const sp = s.root || '—'
+    ;(groups[sp] = groups[sp] || []).push(s)
+  }
+  const order = ((window.CSM_CONFIG && window.CSM_CONFIG.roots) || []).map(r => r.name)
+  return Object.entries(groups).sort(([a], [b]) => {
+    const ai = order.indexOf(a), bi = order.indexOf(b)
+    if (ai === -1 && bi === -1) return a.localeCompare(b)
+    if (ai === -1) return 1
+    if (bi === -1) return -1
+    return ai - bi
+  })
 }
 
 // Empty / loading state for the session list + cards grid (shared). Distinguishes
@@ -281,26 +337,34 @@ function updateTabBadges() {
 function renderPanelList(sessions, selectedKey, changedKeys) {
   if (!sessions.length) { setHtml(document.getElementById('panel-list'), emptyListMessage()); return }
 
-  // Three floated groups, in urgency order:
-  //  1. "⚡ Needs you"  — waiting sessions (claude is blocked on your input), pulled out
-  //     of their category so blocked work is never buried in a collapsed group.
-  //  2. "PINNED"        — your pins (minus any already in Needs you).
-  //  3. category groups — everything else.
+  // "⚡ Needs you" (waiting sessions) always floats to the very top, cross-space —
+  // blocked work must never be buried. Everything else groups by space (when >1),
+  // and PINNED lives INSIDE each space (handled by renderSpaceSection), so there's no
+  // floated PINNED and no per-card space label.
+  const multi = window.multiSpace && window.multiSpace()
   const waiting = sessions.filter(s => s.status === 'waiting')
-  const pinned = sessions.filter(s => isPinnedSession(s) && s.status !== 'waiting')
-  const rest = sessions.filter(s => !isPinnedSession(s) && s.status !== 'waiting')
+  const therest = sessions.filter(s => s.status !== 'waiting')
   let html = ''
   if (waiting.length) {
     waiting.sort((a, b) => rankOf(a) - rankOf(b))
     html += renderCategoryGroup('⚡ Needs you', waiting, selectedKey, changedKeys)
   }
-  if (pinned.length) {
-    pinned.sort((a, b) => rankOf(a) - rankOf(b))
-    html += renderCategoryGroup('PINNED', pinned, selectedKey, changedKeys)
+  if (multi) {
+    html += groupBySpace(therest).map(([space, sess]) =>
+      renderSpaceSection(space, sess, selectedKey, changedKeys)
+    ).join('')
+  } else {
+    // Single space → no sections: pinned cards float at the top (no header), then
+    // category groups.
+    const pinned = therest.filter(isPinnedSession).sort((a, b) => rankOf(a) - rankOf(b))
+    const rest = therest.filter(s => !isPinnedSession(s))
+    if (pinned.length) {
+      html += `<div class="space-pinned">${pinned.map(s => renderListCard(s, selectedKey, changedKeys.has(sessionKey(s)))).join('')}</div>`
+    }
+    html += groupByCategory(rest).map(([cat, sess]) =>
+      renderCategoryGroup(cat, sess, selectedKey, changedKeys)
+    ).join('')
   }
-  html += groupByCategory(rest).map(([cat, sess]) =>
-    renderCategoryGroup(cat, sess, selectedKey, changedKeys)
-  ).join('')
   // Skip DOM rewrite when unchanged — preserves hover/cursor between idle polls.
   setHtml(document.getElementById('panel-list'), html)
 }
@@ -312,15 +376,7 @@ function renderSessionCard(s, selectedKey, changed) {
   const next = firstNextStep(s.nextSteps)
   const cat = s.category || 'OTHER'
   const upd = formatDateTime(s.updatedAt || s.lastActivityAt)  // absolute, matches detail "Last update"
-  // Mirror the list card's lifecycle handling: stale = grey dot + badge; closed/
-  // archived = greyed-white name (via .historical). Without this, the cards view
-  // showed every Running session as live (its raw status) and historical ones bright.
-  const stale = s.state === 'stale'
-  const dotClass = stale ? 'stale' : (s.status || 'idle')
-  const historical = (s.state === 'closed' || s.state === 'archived') ? 'historical' : ''
-  const badge = stale
-    ? `<span class="list-card-badge stale">stale</span>`
-    : (s.status === 'waiting' ? `<span class="list-card-badge waiting">WAIT</span>` : '')
+  const { dotClass, historical, badge } = statusBits(s)
   return `
     <div class="session-card ${dotClass} ${historical} ${sessionKey(s) === selectedKey ? 'selected' : ''} ${changed ? 'just-updated' : ''} ${isPinnedSession(s) ? 'pinned' : ''}"
          data-key="${escapeHtml(sessionKey(s))}">
@@ -346,12 +402,30 @@ function renderSessionCard(s, selectedKey, changed) {
 function renderCardsGrid(sessions, selectedKey, changedKeys = new Set()) {
   if (!sessions.length) { setHtml(document.getElementById('cards-grid'), emptyListMessage()); return }
   // Pinned cards first, then by frozen rank.
-  const sorted = [...sessions].sort((a, b) => {
-    const pa = isPinnedSession(a) ? 0 : 1
-    const pb = isPinnedSession(b) ? 0 : 1
+  const sortCards = (arr) => [...arr].sort((a, b) => {
+    const pa = isPinnedSession(a) ? 0 : 1, pb = isPinnedSession(b) ? 0 : 1
     return pa !== pb ? pa - pb : rankOf(a) - rankOf(b)
   })
-  const html = sorted.map(s => renderSessionCard(s, selectedKey, changedKeys.has(sessionKey(s)))).join('')
+  const grid = (arr) => `<div class="cards-grid-inner">${
+    sortCards(arr).map(s => renderSessionCard(s, selectedKey, changedKeys.has(sessionKey(s)))).join('')}</div>`
+  let html
+  if (window.multiSpace && window.multiSpace()) {
+    // Expandable space sections (reuse .space-* markup + the collapse handler + the
+    // collapsedSpaces Set shared with the list), each wrapping its own cards grid.
+    html = groupBySpace(sessions).map(([space, sess]) => {
+      const collapsed = collapsedSpaces.has(space)
+      return `<div class="space-group">
+        <div class="space-header ${hasBusy(sess) ? 'has-active' : ''}" data-space="${escapeHtml(space)}">
+          <span class="space-chevron ${collapsed ? 'collapsed' : ''}">›</span>
+          <span class="space-name">${escapeHtml(space)}</span>
+          <span class="space-count">${sess.length}</span>
+        </div>
+        <div class="space-sessions ${collapsed ? 'collapsed' : ''}">${grid(sess)}</div>
+      </div>`
+    }).join('')
+  } else {
+    html = grid(sessions)
+  }
   setHtml(document.getElementById('cards-grid'), html)
 }
 
@@ -423,6 +497,17 @@ function ticketPill(ticket) {
   if (!base) return ''
   const url = escapeHtml(base + ticket)
   return `<button class="act pill" data-url="${url}" aria-label="${escapeHtml(ticket)}" data-tip="${escapeHtml(ticket)} · open ticket">${ICON_TICKET}</button>`
+}
+
+// Ticket as a NUMBER label (e.g. FEAT-1842) for list + card views — the id reads at a
+// glance, matching the board's chip. Clickable when a tracker URL is configured, a
+// plain label otherwise (the detail toolbar still uses the compact icon, ticketPill).
+function ticketChip(ticket) {
+  if (!ticket || !/[a-z0-9]/i.test(ticket)) return ''
+  const label = escapeHtml(ticket)
+  const base = (window.CSM_CONFIG && window.CSM_CONFIG.ticketBaseUrl) || ''
+  if (!base) return `<span class="ticket-tag" title="${label}">${label}</span>`
+  return `<button class="ticket-tag ticket-chip" data-url="${escapeHtml(base + ticket)}" data-tip="${label} · open ticket">${label}</button>`
 }
 
 function prPill(prLink) {
@@ -842,6 +927,7 @@ function openSessionDefault(s) {
 window.routeResume = routeResume
 window.routeRestart = routeRestart
 window.openSessionDefault = openSessionDefault
+window.destinationToggle = destinationToggle   // reused by the +New modal (app.js)
 
 function installDelegatedHandlers() {
   if (delegationInstalled) return
@@ -871,6 +957,10 @@ function installDelegatedHandlers() {
     const destSeg = e.target.closest('[data-open-dest]')
     if (destSeg && window.setOpenIn) {
       window.setOpenIn(destSeg.dataset.openDest)
+      // Reflect the pick on every visible destination toggle — the detail-panel one AND
+      // the +New modal's (they share the csm.openIn pref).
+      document.querySelectorAll('.open-dest').forEach(b =>
+        b.classList.toggle('active', b.dataset.openDest === destSeg.dataset.openDest))
       const sel = (window._lastSessions || []).find(x => sessionKey(x) === window._lastSelectedKey)
       if (sel && window.renderDetailPanel) renderDetailPanel(sel, activeTab)   // refresh active segment + routing
       return
@@ -989,6 +1079,19 @@ function installDelegatedHandlers() {
     // Pin toggle — must come before the card-select handler (it's inside a card).
     const pin = e.target.closest('.pin-btn[data-pin-key]')
     if (pin && window.togglePin) { e.stopPropagation(); window.togglePin(pin.dataset.pinKey); return }
+
+    const space = e.target.closest('.space-header[data-space]')
+    if (space) {
+      const sp = space.dataset.space
+      const nowCollapsed = !collapsedSpaces.has(sp)
+      if (nowCollapsed) collapsedSpaces.add(sp)
+      else collapsedSpaces.delete(sp)
+      const chevron = space.querySelector('.space-chevron')
+      const sessionsEl = space.parentElement && space.parentElement.querySelector('.space-sessions')
+      if (chevron) chevron.classList.toggle('collapsed', nowCollapsed)
+      if (sessionsEl) sessionsEl.classList.toggle('collapsed', nowCollapsed)
+      return
+    }
 
     const cat = e.target.closest('.category-header[data-category]')
     if (cat) {

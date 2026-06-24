@@ -8,6 +8,7 @@
   const form = document.getElementById('settings-form')
   const catList = document.getElementById('set-cat-list')
   const colList = document.getElementById('set-col-list')
+  const spaceList = document.getElementById('set-space-list')
   const errEl = document.getElementById('set-error')
   const $ = (id) => document.getElementById(id)
 
@@ -15,9 +16,38 @@
   // colors are #rrggbb. The <input type="color"> already guarantees the latter.
   const NAME_RE = /^[A-Za-z0-9_-]{1,20}$/
   const COLOR_RE = /^#[0-9a-fA-F]{6}$/
+  const escAttr = (s) => String(s == null ? '' : s).replace(/"/g, '&quot;').replace(/</g, '&lt;')
 
   function showError(msg) { errEl.textContent = msg; errEl.hidden = false }
   function clearError() { errEl.hidden = true; errEl.textContent = '' }
+
+  // ── Spaces editor: each row = {name, path}. Renaming a space (the name changed from
+  // its original) retags the categories under it on save; the path re-points scanning.
+  let spaceRowSeq = 0
+  function addSpaceRow(space = {}) {
+    const id = `set-space-path-${spaceRowSeq++}`
+    const item = document.createElement('div')
+    item.className = 'settings-space-item'
+    item.dataset.orig = space.name || ''   // original name → detect rename for category retag
+    // Line 1: name + Browse + remove. Line 2: the selected path (set via Browse only,
+    // read-only — the path input doubles as the display + the value collect() reads).
+    item.innerHTML = `
+      <div class="settings-space-row">
+        <input class="space-name" type="text" placeholder="Name" value="${escAttr(space.name)}" spellcheck="false" autocomplete="off">
+        <button type="button" class="modal-btn path-browse" data-browse="${id}">Browse…</button>
+        <button type="button" class="icon-btn space-remove" title="Remove this space (its folders on disk are left untouched)">✕</button>
+      </div>
+      <input class="space-path" id="${id}" type="text" placeholder="No folder selected — click Browse" value="${escAttr(space.path)}" readonly spellcheck="false" autocomplete="off" title="${escAttr(space.path)}">`
+    item.querySelector('.space-remove').addEventListener('click', () => item.remove())
+    spaceList.appendChild(item)
+  }
+  function renderSpaceRows() {
+    if (!spaceList) return
+    spaceList.innerHTML = ''
+    const roots = (window.CSM_CONFIG && Array.isArray(window.CSM_CONFIG.roots)) ? window.CSM_CONFIG.roots : []
+    if (!roots.length) addSpaceRow()
+    else roots.forEach(addSpaceRow)
+  }
 
   // Name + scope are READ-ONLY labels: they mirror a real folder on disk
   // (<root>/<NAME>), so editing them here would drift from reality (the app never
@@ -26,17 +56,22 @@
   function addCatRow(cat = {}) {
     const name = cat.name || ''
     const scope = cat.scope === 'personal' ? 'personal' : 'work'
+    // The named root the category lives under (its identity is (root, name), so the
+    // same name can exist under several roots). Falls back to the legacy scope mapping.
+    const root = cat.root || (scope === 'personal' ? 'Perso' : 'Work')
     const row = document.createElement('div')
     row.className = 'settings-cat-row'
     row.dataset.name = name
     row.dataset.scope = scope
+    row.dataset.root = root
     row.innerHTML = `
       <input class="cat-color" type="color">
       <span class="cat-name-label"></span>
-      <span class="cat-scope-label">${scope}</span>
+      <span class="cat-scope-label"></span>
       <button type="button" class="icon-btn cat-remove" title="Remove from the dashboard (the folder on disk is left untouched)">✕</button>`
     row.querySelector('.cat-color').value = COLOR_RE.test(cat.color || '') ? cat.color : '#8fd9ff'
     row.querySelector('.cat-name-label').textContent = name || '(unnamed)'
+    row.querySelector('.cat-scope-label').textContent = root   // show which root, not work/personal
     row.querySelector('.cat-remove').addEventListener('click', () => row.remove())
     catList.appendChild(row)
   }
@@ -46,8 +81,7 @@
   function populate() {
     const c = window.CSM_CONFIG || {}
     const obs = c.obsidian || {}
-    $('set-work-root').value = c.workRoot || ''
-    $('set-personal-root').value = c.personalRoot || ''
+    renderSpaceRows()
     $('set-obsidian-enabled').checked = !!obs.enabled
     $('set-work-vault').value = obs.workVaultPath || ''
     $('set-personal-vault').value = obs.personalVaultPath || ''
@@ -71,6 +105,7 @@
     const cats = Array.isArray(c.categories) ? c.categories : []
     if (cats.length === 0) addCatRow()
     else cats.forEach(addCatRow)
+    renderCatSeed()
     renderColRows()
     renderBoardSeed()
     populateTerminalPrefs()
@@ -141,6 +176,67 @@
     if (window.viewMode === 'board' && window.renderBoard) window.renderBoard()
   }
 
+  // ── Category colours: the SAME seed + scheme system as the board. Picking a seed
+  // fills every category's colour input (generated via CSMBoard.paletteColor); the hex
+  // persists in config on save. Seed/scheme remembered in localStorage. "None" = manual.
+  const getCatSeed = () => { try { return localStorage.getItem('csm.catSeed') || '' } catch { return '' } }
+  const getCatScheme = () => { try { return localStorage.getItem('csm.catScheme') || 'spectrum' } catch { return 'spectrum' } }
+  function renderCatSeed() {
+    const grid = $('set-cat-seed')
+    if (!grid || !window.CSM_LOOKS || !window.CSMBoard) return
+    const seed = getCatSeed().toLowerCase()
+    const matchesLook = window.CSM_LOOKS.some(L => L.accent.toLowerCase() === seed)
+    const card = (val, name, swatch) =>
+      `<button type="button" class="look-card" data-cat-seed="${val}" title="${name}">${swatch}<span class="look-name">${name}</span></button>`
+    const looks = window.CSM_LOOKS.map(L => card(L.accent, L.name, `<span class="look-swatch" style="background:${L.accent}"></span>`)).join('')
+    const none = card('', 'None', '<span class="look-swatch" style="background:rgba(var(--tint),0.05)"></span>')
+    const cv = (seed && !matchesLook) ? getCatSeed() : '#7E93B8'
+    const custom = `<label class="look-card look-custom" data-cat-seed="custom" title="Custom seed">
+      <span class="look-swatch look-swatch-custom"><i></i></span><span class="look-name">Custom</span>
+      <input type="color" class="cat-seed-custom-input" value="${cv}">
+    </label>`
+    grid.innerHTML = none + looks + custom
+    grid.querySelectorAll('.look-card').forEach(b => {
+      const v = b.dataset.catSeed
+      const active = v === '' ? !seed : v === 'custom' ? (!!seed && !matchesLook) : v.toLowerCase() === seed
+      b.classList.toggle('active', active)
+    })
+    const scheme = getCatScheme()
+    document.querySelectorAll('.cat-scheme-toggle [data-cat-scheme]').forEach(b => b.classList.toggle('active', b.dataset.catScheme === scheme))
+  }
+  // Fill each category row's colour input from the seed+scheme (in row order). "None"
+  // seed → leave the existing manual colours untouched.
+  function regenerateCatColors() {
+    const seed = getCatSeed()
+    if (!seed) return
+    const scheme = getCatScheme()
+    const inputs = [...catList.querySelectorAll('.settings-cat-row .cat-color')]
+    inputs.forEach((input, i) => {
+      const hex = window.CSMBoard.paletteColor(seed, scheme, i, inputs.length)
+      if (hex) input.value = hex
+    })
+  }
+  function applyCatSeed(seed) {
+    try { localStorage.setItem('csm.catSeed', seed || '') } catch { /* ignore */ }
+    renderCatSeed(); regenerateCatColors()
+  }
+  {
+    const grid = $('set-cat-seed')
+    if (grid) {
+      grid.addEventListener('click', (e) => {
+        const b = e.target.closest('.look-card[data-cat-seed]')
+        if (b && b.dataset.catSeed !== 'custom') applyCatSeed(b.dataset.catSeed)
+      })
+      grid.addEventListener('input', (e) => {
+        if (e.target.classList.contains('cat-seed-custom-input')) applyCatSeed(e.target.value)
+      })
+    }
+    document.querySelectorAll('.cat-scheme-toggle [data-cat-scheme]').forEach(btn => btn.addEventListener('click', () => {
+      try { localStorage.setItem('csm.catScheme', btn.dataset.catScheme) } catch { /* ignore */ }
+      renderCatSeed(); regenerateCatColors()
+    }))
+  }
+
   // ── Board column colours: a seed (reuses the Look swatches) + a scheme ──
   function renderBoardSeed() {
     const grid = $('set-board-seed')
@@ -196,15 +292,47 @@
   // Build a clean USER config (only editable fields) — never the derived
   // scanDirs/order/colorMap/home, which Rust regenerates on load.
   function collect() {
-    const categories = [...catList.querySelectorAll('.settings-cat-row')].map(row => ({
-      name: row.dataset.name,
-      color: row.querySelector('.cat-color').value,
-      scope: row.dataset.scope,
-    }))
+    // Spaces (roots) from the editor. A row whose name changed from its original is a
+    // rename → remember old→new so the categories under it follow.
+    const rename = {}
+    const roots = []
+    for (const item of spaceList.querySelectorAll('.settings-space-item')) {
+      const name = item.querySelector('.space-name').value.trim()
+      const path = item.querySelector('.space-path').value.trim()
+      if (!name) continue
+      if (item.dataset.orig && item.dataset.orig !== name) rename[item.dataset.orig] = name
+      roots.push({ name, path })
+    }
+
+    // Categories are folder-mirrored: only colour is editable here. PRESERVE every
+    // other field from the loaded config — crucially the v2 `root` (and legacy
+    // `scope`). Identity is (root, name) — the same name can live under two roots —
+    // so preserve per pair, not per name. A renamed space retags the category's root.
+    const prevCats = (window.CSM_CONFIG && Array.isArray(window.CSM_CONFIG.categories))
+      ? window.CSM_CONFIG.categories : []
+    const rootOf = (c) => c.root || (c.scope === 'personal' ? 'Perso' : 'Work')
+    const byKey = new Map(prevCats.map(c => [`${rootOf(c)}\0${c.name}`, c]))
+    const categories = [...catList.querySelectorAll('.settings-cat-row')].map(row => {
+      const oldRoot = row.dataset.root || (row.dataset.scope === 'personal' ? 'Perso' : 'Work')
+      const prev = byKey.get(`${oldRoot}\0${row.dataset.name}`) || {}
+      return {
+        name: row.dataset.name,
+        color: row.querySelector('.cat-color').value,
+        root: rename[oldRoot] || oldRoot,              // follow a space rename
+        scope: prev.scope || row.dataset.scope,        // legacy — kept for back-compat / vault
+      }
+    })
+
+    // Legacy workRoot/personalRoot, kept for back-compat (derive prefers `roots`):
+    // map them from the like-named spaces, else the first/second.
+    const byName = (re) => roots.find(r => re.test(r.name))
+    const workSpace = byName(/^work$/i) || roots[0]
+    const persoSpace = byName(/^(perso|personal|personnel)$/i) || roots[1] || roots[0]
     return {
       version: 1,
-      workRoot: $('set-work-root').value.trim(),
-      personalRoot: $('set-personal-root').value.trim(),
+      roots,
+      workRoot: workSpace ? workSpace.path : '',
+      personalRoot: persoSpace ? persoSpace.path : '',
       categories,
       obsidian: {
         enabled: $('set-obsidian-enabled').checked,
@@ -217,18 +345,30 @@
   }
 
   function validate(cfg) {
-    if (!cfg.workRoot) return 'Work root is required.'
-    if (!cfg.personalRoot) return 'Personal root is required.'
+    const roots = cfg.roots || []
+    if (!roots.length) return 'Add at least one space.'
+    const spaceNames = new Set()
+    for (const r of roots) {
+      if (!r.name || r.name.length > 30) return `Invalid space name "${r.name || '(empty)'}".`
+      if (!r.path) return `Space "${r.name}" needs a path.`
+      if (spaceNames.has(r.name)) return `Duplicate space "${r.name}".`
+      spaceNames.add(r.name)
+    }
     if (cfg.categories.length === 0) return 'Add at least one category.'
     const seen = new Set()
     for (const cat of cfg.categories) {
       if (!NAME_RE.test(cat.name)) {
         return `Invalid category "${cat.name || '(empty)'}" — up to 20 letters, digits, _ or -.`
       }
-      // Rust doesn't reject duplicates, but they collide in the derived colorMap/
-      // scanDirs (double chips, sessions listed twice) — block them here.
-      if (seen.has(cat.name)) return `Duplicate category "${cat.name}".`
-      seen.add(cat.name)
+      // A category's space must still exist (e.g. you removed it without moving the cat).
+      if (cat.root && !spaceNames.has(cat.root)) {
+        return `Category "${cat.name}" is in space "${cat.root}" which isn't in your spaces — re-add that space (or remove the category) first.`
+      }
+      // Dedup on (root, name): the same name under two spaces is legitimate — only the
+      // SAME pair twice is a real dup.
+      const dkey = `${cat.root || cat.scope || ''}\0${cat.name}`
+      if (seen.has(dkey)) return `Duplicate category "${cat.name}" under the same space.`
+      seen.add(dkey)
       if (!COLOR_RE.test(cat.color)) return `Invalid color for "${cat.name}".`
     }
     return null
@@ -285,30 +425,47 @@
   // <root>/<NAME>); we derive name=basename + scope=which root. Multi-select adds
   // several at once; anything outside a root, invalid, or already present is skipped
   // with a summary.
+  if ($('set-add-space')) $('set-add-space').addEventListener('click', () => addSpaceRow())
+
   $('set-add-cat-folder').addEventListener('click', async () => {
     if (!window.api.pickDirectories) return
     const picked = await window.api.pickDirectories()
     if (!picked || !picked.length) return
     clearError()
     const c = window.CSM_CONFIG || {}
-    const have = new Set([...catList.querySelectorAll('.settings-cat-row')].map(r => (r.dataset.name || '').toLowerCase()))
+    // The named root a picked folder's PARENT dir maps to: a v2 roots entry whose path
+    // matches, else the legacy workRoot/personalRoot → Work/Perso.
+    const rootForParent = (parent) => {
+      const roots = Array.isArray(c.roots) ? c.roots : []
+      const hit = roots.find(r => r.path === parent)
+      if (hit) return hit.name
+      if (parent === c.workRoot) return 'Work'
+      if (parent === c.personalRoot) return 'Perso'
+      return null
+    }
+    // Identity is (root, name) — so the SAME category name can be added under a second
+    // root (e.g. AI-SYSTEM under both Work and Perso). Dedup on the pair, not the name.
+    const key = (root, name) => `${root}\0${(name || '').toLowerCase()}`
+    const have = new Set([...catList.querySelectorAll('.settings-cat-row')]
+      .map(r => key(r.dataset.root, r.dataset.name)))
     let added = 0
     const skipped = []
     for (const path of picked) {
       const parts = path.replace(/\/+$/, '').split('/')
       const base = parts.pop() || ''
       const parent = parts.join('/')
-      const scope = parent === (c.workRoot || '\0') ? 'work'
-        : parent === (c.personalRoot || '\0') ? 'personal' : null
-      if (!scope) { skipped.push(`${base} (not under a root)`); continue }
+      const root = rootForParent(parent)
+      if (!root) { skipped.push(`${base} (not under a space)`); continue }
       if (!NAME_RE.test(base)) { skipped.push(`${base} (invalid name)`); continue }
-      if (have.has(base.toLowerCase())) { skipped.push(`${base} (already added)`); continue }
-      have.add(base.toLowerCase())
-      addCatRow({ name: base, scope, color: '#8fd9ff' })
+      if (have.has(key(root, base))) { skipped.push(`${base} (already in ${root})`); continue }
+      have.add(key(root, base))
+      const scope = root === 'Perso' ? 'personal' : 'work'   // legacy, drives vault choice
+      addCatRow({ name: base, scope, root, color: '#8fd9ff' })
       added += 1
     }
     if (skipped.length) {
-      showError(`Added ${added}. Skipped: ${skipped.join(', ')}. Pick folders directly inside ${c.workRoot || '—'} or ${c.personalRoot || '—'}.`)
+      const roots = (Array.isArray(c.roots) ? c.roots.map(r => r.path) : [c.workRoot, c.personalRoot]).filter(Boolean)
+      showError(`Added ${added}. Skipped: ${skipped.join(', ')}. Pick folders directly inside one of your spaces: ${roots.join(', ') || '—'}.`)
     }
   })
 
