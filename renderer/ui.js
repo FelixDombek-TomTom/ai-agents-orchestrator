@@ -213,8 +213,11 @@ function statusBits(s) {
 }
 
 function renderListCard(s, selectedKey, changed) {
-  // Full text — CSS (ellipsis) clips to the panel width, so widening the panel reveals more.
-  const preview = escapeHtml(s.lastActivity || s.goal || '')
+  // Unmanaged cards have no goal/activity — show the working dir + last-modified date
+  // inline instead (mirrors the Import picker rows).
+  const preview = s.unmanaged
+    ? escapeHtml([shortHome(s.cwd || ''), formatDateTime(s.updatedAt)].filter(Boolean).join('  ·  '))
+    : escapeHtml(s.lastActivity || s.goal || '')
   const next = firstNextStep(s.nextSteps)
   const { dotClass, historical, badge } = statusBits(s)
   // Selection is keyed on sessionKey (unique per notes.md) — sessionId can be
@@ -388,7 +391,11 @@ function renderPanelList(sessions, selectedKey, changedKeys) {
 // ── Cards view: full-width grid ──
 
 function renderSessionCard(s, selectedKey, changed) {
-  const preview = escapeHtml(truncate(s.lastActivity || s.goal, 110))
+  // Unmanaged: show the working dir as the body; date lives in the foot already (so
+  // don't duplicate it in the preview here).
+  const preview = s.unmanaged
+    ? escapeHtml(shortHome(s.cwd || ''))
+    : escapeHtml(truncate(s.lastActivity || s.goal, 110))
   const next = firstNextStep(s.nextSteps)
   const cat = s.category || 'OTHER'
   const upd = formatDateTime(s.updatedAt || s.lastActivityAt)  // absolute, matches detail "Last update"
@@ -765,6 +772,24 @@ function importBtn(s) {
            data-tip="Import — track this session in a category">${svgIcon('<path d="M12 3v12"/><path d="m8 11 4 4 4-4"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>')}Import</button>`
 }
 
+// "Recent messages" preview — the last few transcript turns for the selected session.
+// Cached by sessionId so the 5s poll re-render re-injects synchronously (no flicker,
+// no refetch); only a selection change (different sessionId) triggers a fresh fetch.
+let _msgCache = { sid: null, html: '' }
+async function loadMessages(sid) {
+  let rows = []
+  try { rows = await window.api.sessionMessages(sid, 8) } catch (_) { rows = [] }
+  const html = rows.length
+    ? rows.map(m => {
+        const who = m.role === 'user' ? 'You' : 'Claude'
+        return `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><span class="detail-msg-role">${who}</span><span class="detail-msg-text">${escapeHtml(truncate(m.text, 280))}</span></div>`
+      }).join('')
+    : '<div class="detail-msgs-empty">No messages.</div>'
+  _msgCache = { sid, html }
+  const el = document.getElementById('detail-messages')
+  if (el && el.dataset.sid === sid) el.innerHTML = html   // only if still the selected session
+}
+
 function renderDetailPanel(s, tab = 'running') {
   const headerEl   = document.getElementById('detail-header')
   const infoEl     = document.getElementById('detail-info-pane')
@@ -838,13 +863,24 @@ function renderDetailPanel(s, tab = 'running') {
   const refs = [ticketPill(s.ticket), prControl(s), notesPill(s.notesPath), boardPill(s)].filter(Boolean).join('')
   const actions = launch + (launch && refs ? '<span class="act-sep"></span>' : '') + refs
 
+  // Recent-messages preview (last few transcript turns) — for any session with a real
+  // transcript. Cached HTML re-injected on poll; a new sessionId triggers loadMessages.
+  const showMsgs = isResumable(s.sessionId)
+  const cachedMsgs = (_msgCache.sid === s.sessionId) ? _msgCache.html : ''
+  const messagesSection = showMsgs
+    ? detailSection('Recent messages',
+        `<div id="detail-messages" class="detail-messages" data-sid="${escapeHtml(s.sessionId)}">${cachedMsgs || '<div class="detail-msgs-empty">Loading…</div>'}</div>`)
+    : ''
+
   setHtml(infoEl, `
     ${metaRows ? `<div class="detail-meta">${metaRows}</div>` : ''}
     ${goalSection}
     ${activitySection}
+    ${messagesSection}
     ${nextStepsSection}
     ${actions ? detailSection('Actions', `<div class="acts">${actions}</div>`) : ''}
   `)
+  if (showMsgs && !cachedMsgs) loadMessages(s.sessionId)
 }
 
 // ── Main render ──

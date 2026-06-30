@@ -1694,3 +1694,11 @@ button.ticket-tag:hover { color: var(--accent); background: rgba(var(--accent-rg
   border: none; background: transparent; color: var(--text-tertiary); font-size: 17px; line-height: 1;
 }
 .skills-banner .sb-dismiss:hover { color: var(--text-primary); background: rgba(var(--tint), 0.08); }
+
+/* Recent-messages preview in the detail panel (last few transcript turns) */
+.detail-messages { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
+.detail-msg { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 6px; background: rgba(var(--tint), 0.05); border-left: 2px solid var(--card-border); }
+.detail-msg-assistant { border-left-color: rgba(var(--accent-rgb), 0.6); }
+.detail-msg-role { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-tertiary); }
+.detail-msg-text { font-size: 12px; color: var(--text-secondary); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.detail-msgs-empty { font-size: 12px; color: var(--text-tertiary); font-style: italic; }
