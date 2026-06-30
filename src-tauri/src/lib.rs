@@ -3,6 +3,7 @@ mod pty;
 mod reader;
 mod git;
 mod terminal;
+mod skills;
 
 use tauri::Manager;
 
@@ -90,16 +91,20 @@ fn open_in_terminal(cwd: String, session_id: String) -> Result<(), String> {
         return Err("invalid session id".into());
     }
     // Closed sessions may send an empty/relative cwd — only cd when it's absolute.
+    // --permission-mode auto: a resumed session must be able to run /close-session and
+    // /save-session, which WRITE notes.md (and so bail in plan mode at their Step 0). Plan
+    // mode would leave the session perpetually "stale" because the close never records.
+    // Matches +New / Import (which already force auto for the same reason).
     let cmd = if std::path::Path::new(&cwd).is_absolute() {
         format!(
-            "cd {} && claude --resume {} --model {}",
+            "cd {} && claude --resume {} --model {} --permission-mode auto",
             pty::shell_quote(&cwd),
             session_id,
             pty::shell_quote(pty::CLAUDE_MODEL),
         )
     } else {
         format!(
-            "claude --resume {} --model {}",
+            "claude --resume {} --model {} --permission-mode auto",
             session_id,
             pty::shell_quote(pty::CLAUDE_MODEL),
         )
@@ -388,8 +393,11 @@ fn restore_session(slug: String, session_id: String) -> Result<(), String> {
         .unwrap_or_else(|| config::home().to_string_lossy().into_owned());
 
     let prompt = format!("/restart-session {slug}");
+    // --permission-mode auto: /restart-session writes (re-registers + checks out the
+    // branch) and the reopened session must be able to /close-session later — both bail in
+    // plan mode. Matches +New / Import / Resume.
     let cmd = format!(
-        "cd {} && claude --model {} {}",
+        "cd {} && claude --model {} --permission-mode auto {}",
         pty::shell_quote(&dir),
         pty::shell_quote(pty::CLAUDE_MODEL),
         pty::shell_quote(&prompt),
@@ -763,6 +771,59 @@ fn set_pr_link(notes_path: String, url: String) -> Result<(), String> {
     atomic_write(&abs, &set_pr_link_in_frontmatter(&content, url))
 }
 
+/// Has this session's notes.md been freshly wrapped up (a `/close-session` write) since
+/// `since_ms`? The embedded "End session" button injects `/close-session` into the live
+/// pty, then polls this until the AI wrap-up is written — then it kills the pty so the
+/// session moves to Closed (not stale). Read-only, confined to a notes.md under a root.
+/// The mtime gate prevents a pre-existing (older) close from reading as "just closed".
+#[tauri::command]
+fn notes_closed_since(notes_path: String, since_ms: f64) -> Result<bool, String> {
+    let abs = notes_md_under_root(&notes_path)?;
+    let mtime_ms = std::fs::metadata(&abs)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0);
+    if mtime_ms + 1000.0 < since_ms {
+        return Ok(false); // not written since we injected /close-session
+    }
+    let content = std::fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+    Ok(reader::session_history_info(&content).0 == "closed")
+}
+
+/// Stamp a close marker directly into the session's notes.md history — the guaranteed
+/// fallback for the "End session" button when `/close-session` produced no fresh wrap-up
+/// (nothing new to summarise, or it was in plan mode). Ensures the session lands in
+/// **Closed**, not stale, even without an AI summary. Idempotent for today: if it's
+/// already wrapped up with TODAY's date, do nothing (avoids a duplicate when
+/// /close-session did write). Mirrors archive_session's confined atomic write.
+#[tauri::command]
+fn close_session(notes_path: String) -> Result<(), String> {
+    let abs = notes_md_under_root(&notes_path)?;
+    let content = std::fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+    let stamp = std::process::Command::new("date")
+        .arg("+%Y-%m-%d %H:%M")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let (date, time) = match stamp.split_once(' ') {
+        Some((d, t)) if !d.is_empty() => (d, t),
+        _ => return Err("could not determine the current date".into()),
+    };
+    // Already closed today (e.g. /close-session just wrote a fresh wrap-up) → no double-stamp.
+    let (status, last_date) = reader::session_history_info(&content);
+    if status == "closed" && last_date.as_deref() == Some(date) {
+        return Ok(());
+    }
+    // `?? → HH:MM` is the legacy close shape is_wrapped_up recognises (no session id needed).
+    let line =
+        format!("- {date} ?? → {time} | closed from the dashboard (ended without a /close-session summary)");
+    atomic_write(&abs, &stamp_archived(&content, &line))
+}
+
 /// Open a native folder picker for Settings; returns the chosen absolute path, or
 /// null if cancelled. MUST stay `async`: the native panel (rfd) runs on the main
 /// thread and `blocking_pick_folder` blocks the caller on a channel — only safe
@@ -904,8 +965,12 @@ pub fn run() {
             archive_session,
             delete_session,
             set_pr_link,
+            notes_closed_since,
+            close_session,
             can_reveal_terminal,
             reveal_terminal,
+            skills::install_skills,
+            skills::skills_status,
             pty::pty_spawn,
             pty::pty_input,
             pty::pty_resize,

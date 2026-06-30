@@ -362,14 +362,10 @@ function selectSession(key) {
   // running in the background). Only "End session ✕" kills.
   if (changing) {
     const sel = selectedKey && sessions.find(s => sessionKey(s) === selectedKey)
-    // A session has at most one live embedded pty, keyed by notesPath (embedded +New) OR
-    // sessionId (Resume/Restart). Prefer notesPath so a +New session reveals its terminal.
-    const has = window.hasLiveTerminal
-    const tkey = sel && has && (
-      (sel.notesPath && has(sel.notesPath)) ? sel.notesPath
-        : (sel.sessionId && has(sel.sessionId)) ? sel.sessionId
-          : null
-    )
+    // A session has at most one live embedded pty. liveTerminalKeyFor finds it by notes.md
+    // (stable across resume sid-changes) then by sessionId — so a backgrounded terminal is
+    // re-revealed whether it was a +New (notesPath key) or a resumed one (older sid key).
+    const tkey = sel && window.liveTerminalKeyFor ? window.liveTerminalKeyFor(sel.sessionId, sel.notesPath) : null
     if (tkey) {
       window.openTerminalPane(tkey, sel.cwd || '')
     } else if (window.getTerminalVisible && window.getTerminalVisible()) {
@@ -424,10 +420,10 @@ function restoreTerminalForSelected() {
   if (window.getTerminalVisible && window.getTerminalVisible()) return
   if (!selectedKey) return
   const sel = sessions.find(s => sessionKey(s) === selectedKey)
-  const sid = sel && sel.sessionId
-  if (sid && window.hasLiveTerminal && window.hasLiveTerminal(sid) && window.openTerminalPane) {
-    window.openTerminalPane(sid, sel.cwd || '')
-  }
+  if (!sel || !window.openTerminalPane) return
+  // Find the live terminal by notes.md (stable across resume sid-changes) then sessionId.
+  const tkey = window.liveTerminalKeyFor ? window.liveTerminalKeyFor(sel.sessionId, sel.notesPath) : null
+  if (tkey) window.openTerminalPane(tkey, sel.cwd || '')
 }
 
 function setViewMode(mode) {
@@ -833,7 +829,7 @@ document.getElementById('new-session-form').addEventListener('submit', async (e)
     window._lastSelectedKey = res.notesPath
     // openTerminalPane → onTerminalOpened flips to the Running tab WITHOUT nulling the
     // selection (switchTab() would reset selectedKey, collapsing the panel — bug fixed).
-    window.openTerminalPane(res.notesPath, '', '', res.command)
+    window.openTerminalPane(res.notesPath, '', '', res.command, res.notesPath)
   }
 })
 
@@ -1007,6 +1003,44 @@ async function seedTabCounts() {
   } catch (e) { /* badges fall back to lazy per-visit fill */ }
 }
 
+// First-launch nudge: if the bundled session skills aren't in ~/.claude/skills yet,
+// offer a one-click install (non-force — a fresh install, never clobbering edits).
+// Dismissible (persisted), and silent once the skills are present.
+async function maybeShowSkillsBanner() {
+  const el = document.getElementById('skills-banner')
+  if (!el || !window.api || !window.api.skillsStatus) return
+  if (localStorage.getItem('csm.skillsBannerDismissed') === '1') return
+  let status
+  try { status = await window.api.skillsStatus() } catch { return }
+  if (!status || status.installed) return
+  el.innerHTML =
+    '<span class="sb-text">The session skills (<code>/start-session</code>…) aren\'t installed yet. ' +
+    'Install them into <code>~/.claude/skills</code> to drive ＋New, Resume and Restart.</span>' +
+    '<button type="button" class="sb-install">Install skills</button>' +
+    '<button type="button" class="sb-dismiss" aria-label="Dismiss">×</button>'
+  el.hidden = false
+  const install = el.querySelector('.sb-install')
+  install.addEventListener('click', async () => {
+    install.disabled = true; install.textContent = 'Installing…'
+    const res = await window.api.installSkills(false)
+    if (res && res.ok) {
+      el.hidden = true; el.innerHTML = ''
+      if (window.confirmAction) {
+        const n = (res.installed || []).filter(s => s !== 'lib').length
+        const extra = res.config_seeded ? ' A default config was created — set your spaces in Settings (⚙).' : ''
+        window.confirmAction({ title: 'Session skills installed', body: `${n} skills are now in ~/.claude/skills.${extra} Open a fresh Claude Code session to use them.`, confirmLabel: 'OK' })
+      }
+    } else {
+      install.disabled = false; install.textContent = 'Install skills'
+      if (window.confirmAction) window.confirmAction({ title: 'Install failed', body: (res && res.error) || 'unknown error', confirmLabel: 'OK' })
+    }
+  })
+  el.querySelector('.sb-dismiss').addEventListener('click', () => {
+    localStorage.setItem('csm.skillsBannerDismissed', '1')
+    el.hidden = true; el.innerHTML = ''
+  })
+}
+
 async function boot() {
   // Sync the native window background to the saved theme (the inline head script already
   // set dataset.theme before first paint) so a resize never flashes the wrong colour.
@@ -1022,6 +1056,7 @@ async function boot() {
   populateNewSessionCategories()              // fill the +New dropdown (from config)
   fetchAndRender(true)                        // initial → sort
   seedTabCounts()                             // fill ALL tab badges at launch (not just on visit)
+  maybeShowSkillsBanner()                     // first-launch nudge if skills aren't installed yet
   // poll → keep order frozen; skip if the previous fetch is still running (no stacking)
   setInterval(() => {
     if (viewMode === 'board') window.refreshBoard()

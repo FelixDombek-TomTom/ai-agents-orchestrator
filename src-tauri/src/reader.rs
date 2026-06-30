@@ -600,7 +600,13 @@ pub fn get_sessions() -> Vec<Value> {
 
         out.push(json!({
             "sessionId": sid,
-            "name": data.get("name").and_then(Value::as_str).unwrap_or(""),
+            // Prefer the registered name (active-sessions.json, set by /start-session's
+            // rename) — same source as category/ticket below. Claude Code often leaves the
+            // pidfile `name` empty, which showed managed sessions as "unnamed". Fall back to
+            // the pidfile title for unmanaged live sessions.
+            "name": entry_meta.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+                .or_else(|| data.get("name").and_then(Value::as_str))
+                .unwrap_or(""),
             "cwd": launch_cwd,
             "pid": pid,
             "status": data.get("status").and_then(Value::as_str).unwrap_or("idle"),
@@ -619,7 +625,127 @@ pub fn get_sessions() -> Vec<Value> {
             "prLink": pr_link,
         }));
     }
+
+    // Recover identity for LIVE sessions that aren't in active-sessions.json — e.g. an
+    // archived/closed session resumed directly. The Running tab keys category/notes/root
+    // off active-sessions, so without this they'd show uncategorised ("OTHER") with no
+    // workspace. The notes.md records the live id in its history, so relink via that.
+    // Only scans when something is actually unregistered → the common poll pays nothing.
+    let needs_recovery =
+        |s: &Value| s.get("category").and_then(Value::as_str).is_none_or(str::is_empty);
+    let missing: HashSet<String> = out
+        .iter()
+        .filter(|s| needs_recovery(s))
+        .filter_map(|s| s.get("sessionId").and_then(Value::as_str).map(String::from))
+        .collect();
+    if !missing.is_empty() {
+        let recovered = recover_unregistered(&cfg, &missing);
+        for s in out.iter_mut() {
+            if !needs_recovery(s) {
+                continue;
+            }
+            let sid = s.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(meta) = recovered.get(&sid) {
+                s["category"] = meta["category"].clone();
+                s["ticket"] = meta["ticket"].clone();
+                s["notesPath"] = meta["notesPath"].clone();
+                s["root"] = meta["root"].clone();
+                if s.get("name").and_then(Value::as_str).unwrap_or("").is_empty() {
+                    s["name"] = meta["name"].clone();
+                }
+            }
+        }
+    }
     out
+}
+
+/// Does this notes.md record `session=<sid>` in its history? Links a live session id to
+/// its managed notes.md when active-sessions.json has no entry — a resumed archived/closed
+/// session is de-registered but still records every session in its lineage as a
+/// `session=<id>` history line. (Session ids are full UUIDs, so a substring match can't
+/// collide with a different id.)
+fn notes_records_session(content: &str, sid: &str) -> bool {
+    !sid.is_empty() && content.contains(&format!("session={sid}"))
+}
+
+/// A real Claude session id (UUID-ish: hex + hyphens, ≥32 chars). Filters out
+/// `/start-session` placeholders like `to fill (open the parallel session, …)`.
+fn is_resumable_sid(s: &str) -> bool {
+    s.len() >= 32 && s.contains('-') && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// When a notes.md carries no real frontmatter session_id (a stub/placeholder), find the
+/// most-recently-active session id registered to it in active-sessions.json whose
+/// transcript still exists — so the dashboard can offer Resume, not only Restart.
+fn latest_resumable_sid(notes_path: &str) -> Option<String> {
+    let active: Value = fs::read_to_string(home().join(".claude").join("active-sessions.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let mut best: Option<(String, SystemTime)> = None;
+    for (sid, e) in active.as_object()? {
+        if e.get("notes_path").and_then(Value::as_str) != Some(notes_path) || !is_resumable_sid(sid) {
+            continue;
+        }
+        let tr = read_transcript(sid);
+        if !tr.found {
+            continue;
+        }
+        let mt = tr.mtime.unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(_, bm)| mt > *bm) {
+            best = Some((sid.clone(), mt));
+        }
+    }
+    best.map(|(sid, _)| sid)
+}
+
+/// For live session ids with no active-sessions.json entry, find the managed notes.md
+/// whose history records each id and recover its category / ticket / root / notesPath.
+/// Scans the category dirs ONCE; the caller only invokes it when `want` is non-empty.
+/// An unmanaged id (in no notes.md) is simply absent from the result → stays "OTHER".
+fn recover_unregistered(cfg: &Value, want: &HashSet<String>) -> HashMap<String, Value> {
+    let mut found: HashMap<String, Value> = HashMap::new();
+    if want.is_empty() {
+        return found;
+    }
+    let scan_dirs = cfg.get("scanDirs").and_then(Value::as_array).cloned().unwrap_or_default();
+    for sd in &scan_dirs {
+        let Some(base) = sd.get("base").and_then(Value::as_str) else { continue };
+        let category = sd.get("category").and_then(Value::as_str).unwrap_or("");
+        let root = sd.get("root").cloned().unwrap_or(Value::Null);
+        let Ok(entries) = fs::read_dir(base) else { continue };
+        for entry in entries.flatten() {
+            if found.len() == want.len() {
+                return found; // every wanted id recovered — stop early
+            }
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let notes = dir.join("notes.md");
+            let Ok(content) = fs::read_to_string(&notes) else { continue };
+            let hits: Vec<String> = want
+                .iter()
+                .filter(|s| !found.contains_key(*s) && notes_records_session(&content, s))
+                .cloned()
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+            let fm = parse_frontmatter(&content);
+            let meta = json!({
+                "category": category,
+                "ticket": fv(&fm, "ticket"),
+                "name": fv(&fm, "name"),
+                "notesPath": notes.to_string_lossy().into_owned(),
+                "root": root.clone(),
+            });
+            for sid in hits {
+                found.insert(sid, meta.clone());
+            }
+        }
+    }
+    found
 }
 
 /// Parse the leading `---\n…\n---` YAML-ish frontmatter into key→value pairs
@@ -719,7 +845,11 @@ pub(crate) fn session_history_info(content: &str) -> (String, Option<String>) {
     if lines.is_empty() {
         return ("stale".into(), None);
     }
-    if let Some(a) = lines.iter().find(|l| l.to_uppercase().contains("ARCHIVED")) {
+    // A genuine archive is the pipe-delimited `| ARCHIVED |` token that
+    // /archive-session writes — NOT the word "archived" appearing in summary prose
+    // (the dashboard's own project notes discuss archiving constantly, which used to
+    // false-positive the whole session as Archived).
+    if let Some(a) = lines.iter().find(|l| l.split('|').any(|seg| seg.trim() == "ARCHIVED")) {
         return ("archived".into(), lead_date(a));
     }
     // The NEWEST-dated entry decides the state — not the last physical line. A session
@@ -812,7 +942,17 @@ fn scan_historical() -> Vec<Value> {
             let (mut hist_status, hist_date) = session_history_info(&content);
             let fm = parse_frontmatter(&content);
             let notes_path = notes.to_string_lossy().into_owned();
-            let tr = fm.get("session_id").map(|sid| read_transcript(sid));
+            // Effective resumable id: the frontmatter session_id if it's a real UUID, else
+            // the latest id registered to this notes.md in active-sessions.json. A
+            // /start-session stub leaves session_id as a "to fill (…)" placeholder, so
+            // without this Resume is never offered (only Restart) even when a live
+            // transcript exists.
+            let eff_sid = fm
+                .get("session_id")
+                .filter(|s| is_resumable_sid(s))
+                .cloned()
+                .or_else(|| latest_resumable_sid(&notes_path));
+            let tr = eff_sid.as_ref().map(|sid| read_transcript(sid));
             // A "closed" session whose transcript was touched on a LATER day than its
             // last /close-session was reopened (resumed) + worked on without re-closing →
             // surface it as stale (open work) rather than closed. (Resume/restart-session don't
@@ -828,12 +968,19 @@ fn scan_historical() -> Vec<Value> {
             // Lifecycle bucket (closed | stale | archived) is carried on each session
             // as `historyStatus`; the caller filters/partitions. Exclude live sessions
             // (the Running tab owns them) regardless of bucket.
-            if let Some(sid) = fm.get("session_id") {
+            if let Some(sid) = eff_sid.as_ref() {
                 if running_ids.contains(sid) {
                     continue;
                 }
             }
             if active_notes.contains(&notes_path) {
+                continue;
+            }
+            // A managed session that's currently LIVE belongs to the Running tab — even
+            // when it's de-registered from active-sessions.json (e.g. an archived/closed
+            // session resumed directly). get_sessions recovers it into Running via the
+            // same `session=<id>` history link, so exclude it here to avoid double-listing.
+            if running_ids.iter().any(|sid| notes_records_session(&content, sid)) {
                 continue;
             }
 
@@ -867,7 +1014,7 @@ fn scan_historical() -> Vec<Value> {
 
             out.push(json!({
                 "notesPath": notes_path,
-                "sessionId": fv(&fm, "session_id"),
+                "sessionId": eff_sid.clone().map(Value::String).unwrap_or(Value::Null),
                 "cwd": cwd,
                 "resumable": resumable,
                 "category": cat,
@@ -925,10 +1072,30 @@ fn bucket_by_status(all: Vec<Value>) -> Value {
 mod tests {
     use super::{
         bucket_by_status, date_to_days, discover_meta_lines, extract_pr_urls, lead_date,
-        parse_frontmatter, pick_pr_url, reopened_after_close, root_for_notes_path,
-        session_history_info, Transcript,
+        is_resumable_sid, notes_records_session, parse_frontmatter, pick_pr_url,
+        reopened_after_close, root_for_notes_path, session_history_info, Transcript,
     };
     use serde_json::json;
+
+    #[test]
+    fn is_resumable_sid_accepts_uuid_rejects_placeholder() {
+        assert!(is_resumable_sid("b59fd8e8-fe1e-4ac5-bf6d-9a242a7f900f"));
+        // /start-session "to fill (…)" stub is not a resumable id → UI offers Restart only.
+        assert!(!is_resumable_sid("to fill (open the parallel session, then /restart-session X)"));
+        assert!(!is_resumable_sid(""));
+        assert!(!is_resumable_sid("short"));
+    }
+
+    #[test]
+    fn notes_records_session_links_live_id_via_history_line() {
+        let content = "## Session history\n- 2026-06-04 | ARCHIVED | archived via /archive\n\
+            - 2026-06-08 | session=b96f3fd7-2b41-4ba9-b584-fad5dcb850f8 | handoff written\n";
+        // The exact live id recorded in a `session=` line is found…
+        assert!(notes_records_session(content, "b96f3fd7-2b41-4ba9-b584-fad5dcb850f8"));
+        // …an unrelated id is not, and an empty id never matches.
+        assert!(!notes_records_session(content, "deadbeef-0000-0000-0000-000000000000"));
+        assert!(!notes_records_session(content, ""));
+    }
 
     #[test]
     fn root_for_notes_path_matches_longest_base_and_handles_unknown() {
@@ -997,8 +1164,16 @@ mod tests {
             status("- 2026-06-18 | session=abc | closed it\n- 2026-06-19 (in progress) | session=abc | back at it"),
             "stale"
         );
-        // ARCHIVED marker wins regardless of position
-        assert_eq!(status("- 2026-06-19 | session=abc | done\n- ARCHIVED 2026-06-20"), "archived");
+        // the genuine "| ARCHIVED |" marker wins regardless of position
+        assert_eq!(
+            status("- 2026-06-19 | session=abc | done\n- 2026-06-20 | ARCHIVED | archived via /archive-session"),
+            "archived"
+        );
+        // the WORD "archived" in summary prose must NOT classify the session as archived
+        assert_eq!(
+            status("- 2026-06-19 | session=abc | archived the old branch and shipped the fix"),
+            "closed"
+        );
         // no history section → stale
         assert_eq!(session_history_info("## Goal\nx\n").0, "stale");
     }

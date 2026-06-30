@@ -114,8 +114,12 @@ pub fn pty_spawn(
     };
     let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
 
-    // Resume the session in a login shell (so PATH/etc. are set, claude is found),
-    // from the session's recorded cwd (Claude Code keys --resume by directory).
+    // Resume the session in an INTERACTIVE login shell (so PATH/etc. are set and `claude`
+    // is found), from the session's recorded cwd (Claude Code keys --resume by directory).
+    // Interactive matters: tools like `claude` are commonly added to PATH in ~/.zshrc
+    // (sourced only for interactive shells), not ~/.zprofile. A plain login shell (`-lc`)
+    // skips ~/.zshrc, so a Finder-launched app (which inherits only a minimal PATH) then
+    // can't find `claude`. `-ilc` sources both, matching a real terminal tab.
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
     let command = command.trim().to_string();
     let inner = if !command.is_empty() {
@@ -125,23 +129,28 @@ pub fn pty_spawn(
         // /restart-session branch, which already runs a slash command in the pty.
         command
     } else if restart_slug.is_empty() {
+        // --permission-mode auto: the resumed session must be able to run /close-session
+        // and /save-session (which WRITE notes.md and bail in plan mode). Without it a
+        // resume in plan mode can never record its close → it lingers as "stale". Matches
+        // +New / Import.
         format!(
-            "cd {} && claude --resume {} --model {}",
+            "cd {} && claude --resume {} --model {} --permission-mode auto",
             shell_quote(&cwd),
             shell_quote(&session_id),
             shell_quote(CLAUDE_MODEL),
         )
     } else {
-        // /restart-session rebuilds from notes — no transcript needed.
+        // /restart-session rebuilds from notes — no transcript needed. Auto mode so the
+        // skill (which writes + re-registers) and a later /close-session aren't blocked.
         format!(
-            "cd {} && claude --model {} {}",
+            "cd {} && claude --model {} --permission-mode auto {}",
             shell_quote(&cwd),
             shell_quote(CLAUDE_MODEL),
             shell_quote(&format!("/restart-session {restart_slug}")),
         )
     };
     let mut cmd = CommandBuilder::new(&shell);
-    cmd.arg("-lc");
+    cmd.arg("-ilc");
     cmd.arg(&inner);
     for (k, v) in std::env::vars() {
         // Don't leak the HOST terminal's identity into the embedded pty. Launched

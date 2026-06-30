@@ -115,6 +115,38 @@ function ensureTerminal(sessionId, restartSlug = '', command = '') {
   })
   term.loadAddon(fitAddon)
   term.loadAddon(webLinksAddon)
+  // Make absolute file paths ⌘-clickable too (the WebLinksAddon only does web URLs).
+  // ⌘+click opens the path in its default app (a folder opens in Finder) via open_path.
+  // NB: manual "is this part of a URL / mid-word?" check instead of a regex lookbehind —
+  // older WKWebView builds don't support lookbehind, and a regex syntax error there would
+  // break the whole renderer.
+  term.registerLinkProvider({
+    provideLinks(y, cb) {
+      const line = term.buffer.active.getLine(y - 1)   // provideLinks y is 1-based
+      if (!line) return cb(undefined)
+      const text = line.translateToString(true)
+      const re = /(?:~\/|\/)[\w@.+\-/]+/g
+      const links = []
+      let m
+      while ((m = re.exec(text)) !== null) {
+        const before = m.index > 0 ? text[m.index - 1] : ''
+        if (/[\w:/]/.test(before)) continue              // skip http(s):// + mid-word slashes
+        const path = m[0].replace(/[.,;:!?)\]}>]+$/, '')  // drop trailing punctuation
+        if (path.length < 3) continue
+        const startX = m.index + 1                        // 1-based column
+        links.push({
+          range: { start: { x: startX, y }, end: { x: startX + path.length - 1, y } },
+          text: path,
+          activate() {
+            const home = window.CSM_CONFIG && window.CSM_CONFIG.home
+            const abs = path.startsWith('~/') && home ? home + path.slice(1) : path
+            window.api.openPath(abs)
+          },
+        })
+      }
+      cb(links.length ? links : undefined)
+    },
+  })
   // NB: term.open() is deferred to showTerminal, once the div is visible.
   // Opening while the div is display:none makes xterm measure a 0×0 char cell,
   // so FitAddon.fit() bails out (proposeDimensions returns undefined for a
@@ -141,22 +173,10 @@ function ensureTerminal(sessionId, restartSlug = '', command = '') {
     window.api.ptyInput(sessionId, data)
   })
 
-  // Scroll fix: WKWebView + the canvas renderer intermittently stop honouring the
-  // viewport's native wheel-scroll until a drag-selection forces a render (the "stuck
-  // scroll" bug). Own the wheel deterministically via xterm's scrollLines API — capture
-  // phase + stopPropagation so xterm's own (flaky-here) handler can't also fire/double it.
-  // Accumulate sub-line pixel deltas so trackpads still feel smooth.
-  let wheelAcc = 0
-  div.addEventListener('wheel', (e) => {
-    const el = term.element
-    if (!el) return                                   // not opened yet
-    const cell = term.rows > 0 ? el.clientHeight / term.rows : 17   // exact px per row
-    wheelAcc += (e.deltaMode === 1 ? e.deltaY * cell : e.deltaY)    // lines vs pixels
-    const lines = Math.trunc(wheelAcc / cell)
-    if (lines) { term.scrollLines(lines); wheelAcc -= lines * cell }
-    e.preventDefault()
-    e.stopPropagation()
-  }, { passive: false, capture: true })
+  // Wheel-scroll is left to the DOM renderer's native viewport. (An earlier custom
+  // wheel→scrollLines handler was a workaround for the canvas renderer freezing in
+  // WKWebView; now that we're on the DOM renderer the native scroll works, and the
+  // handler only got in the way — it preventDefault'd the native scroll.)
 
   const entry = { term, fitAddon, div, rendererAddon: null, spawned: false, opened: false, restartSlug, command }
   terminals.set(sessionId, entry)
@@ -200,16 +220,32 @@ function showTerminal(sessionId, cwd, restartSlug = '', command = '') {
   activeTerminalSession = sessionId
 }
 
-function openTerminalPane(sessionId, cwd, restartSlug = '', command = '') {
+function openTerminalPane(sessionId, cwd, restartSlug = '', command = '', notesPath = '') {
   const infoPane = document.getElementById('detail-info-pane')
   const termPane = document.getElementById('detail-terminal-pane')
   infoPane.style.display = 'none'
   termPane.style.display = 'flex'
   terminalVisible = true
   showTerminal(sessionId, cwd, restartSlug, command)
+  // Tag the terminal with its managed notes.md (stable across resume sid-changes). A
+  // session resumed twice gets a new sessionId each time, but its notesPath is constant —
+  // so we can re-find a backgrounded terminal by notesPath even when its Map key is an
+  // older sid. Set once (first open); re-reveals pass no notesPath and keep the original.
+  const entry = terminals.get(sessionId)
+  if (entry && notesPath && !entry.notesPath) entry.notesPath = notesPath
   // Resuming makes the session live → let app.js remember it (so the panel
   // survives the Closed→Running migration) and flip the view to Running.
   if (window.onTerminalOpened) window.onTerminalOpened(sessionId)
+}
+
+// Find a live (backgrounded) terminal by its managed notes.md, regardless of the Map key
+// (which may be an older sessionId from a previous resume). Returns the key, or null.
+function terminalKeyForNotes(notesPath) {
+  if (!notesPath) return null
+  for (const [key, entry] of terminals) {
+    if (entry.notesPath === notesPath) return key
+  }
+  return null
 }
 
 // Stop SHOWING the terminal without killing it — the xterm + Rust pty stay alive
@@ -225,16 +261,22 @@ function hideTerminalPane() {
   activeTerminalSession = null
 }
 
-// Deliberately END the active session: kill its pty and dispose its xterm. Wired
-// only to the explicit "End session ✕" button — every other path (switch, ⌨
-// toggle-off, drawer close) merely hides, so closing a view never kills claude.
-function closeTerminalPane() {
-  const sid = activeTerminalSession
+// The terminal key is a notesPath (embedded +New) or a sessionId (Resume/Restart) —
+// resolve the session's notes.md so we can wrap it up on End.
+function notesPathForKey(key) {
+  if (key && key.endsWith('/notes.md')) return key
+  const s = (window._lastSessions || []).find(x => x.sessionId === key)
+  return (s && s.notesPath) || ''
+}
+
+// Kill the pty + dispose the xterm for `sid`, then restore the view. The hide is guarded
+// on `sid` still being the active one, so an async End that completes after the user
+// switched away doesn't yank a different session's terminal.
+function killTerminal(sid) {
   try {
     if (sid) {
-      // Kill the pty FIRST — ending the session is the whole point, and it must not
-      // be skipped if xterm teardown below throws (renderer-addon disposal can hiccup
-      // in WKWebView). Otherwise claude keeps running and the pane stays stuck.
+      // Kill the pty FIRST — ending is the whole point, and must not be skipped if xterm
+      // teardown throws (renderer-addon disposal can hiccup in WKWebView).
       try { window.api.ptyKill(sid) } catch (e) { console.error('ptyKill failed:', e) }
       const entry = terminals.get(sid)
       if (entry) {
@@ -244,10 +286,63 @@ function closeTerminalPane() {
       }
     }
   } finally {
-    // Always restore the view + clear state, even if teardown threw above.
-    hideTerminalPane()
+    if (activeTerminalSession === sid) hideTerminalPane()
     if (window.onTerminalClosed) window.onTerminalClosed()
   }
+}
+
+// "End session ✕": close the session WITH an AI wrap-up, then end it. Injects
+// /close-session into the live pty so claude writes the full summary to notes.md, polls
+// until that close is recorded, then kills the pty → the session lands in Closed (not
+// stale). Wired only to the explicit "End session ✕" button — switch / ⌨ toggle / drawer
+// close merely hide (pty stays alive). Falls back to a plain kill for an unmanaged session
+// (no notes.md), and offers "end anyway" if the wrap-up never lands (e.g. plan mode).
+// Guarantee the session lands in Closed: if /close-session didn't write a fresh wrap-up
+// (nothing new to summarise, or plan mode), stamp a close marker directly, then kill the
+// pty. So End ALWAYS → Closed, never stale.
+async function endNow(sid, notesPath, msg) {
+  const entry = terminals.get(sid)
+  if (entry && msg) { try { entry.term.write(`\r\n\x1b[2m${msg}\x1b[0m\r\n`) } catch (_) {} }
+  if (notesPath && window.api.closeSession) {
+    try { await window.api.closeSession(notesPath) } catch (_) { /* fall through to kill */ }
+  }
+  killTerminal(sid)
+}
+
+const ending = new Set()
+function closeTerminalPane() {
+  const sid = activeTerminalSession
+  if (!sid) { hideTerminalPane(); return }
+  const notesPath = notesPathForKey(sid)
+  // Second click while a wrap-up is in flight = end now (stamp a close, no AI summary).
+  if (ending.has(sid)) { ending.delete(sid); endNow(sid, notesPath, '[ending now — closing without a summary]'); return }
+  // Unmanaged session (no notes.md): nothing to wrap up — just kill.
+  if (!notesPath || !window.api.notesClosedSince) { killTerminal(sid); return }
+
+  ending.add(sid)
+  const since = Date.now()
+  const entry = terminals.get(sid)
+  if (entry) entry.term.write('\r\n\x1b[2m[ending — writing wrap-up via /close-session… closes once it is saved]\x1b[0m\r\n')
+  // Submit with a carriage return (\r = Enter). A \n is a line feed → claude's TUI inserts
+  // a newline in the input instead of submitting, so the command would just sit there.
+  window.api.ptyInput(sid, '/close-session\r')
+
+  const POLL = 2000, TIMEOUT = 75000
+  let waited = 0
+  const iv = setInterval(async () => {
+    if (!terminals.has(sid)) { clearInterval(iv); ending.delete(sid); return }  // pty already gone
+    waited += POLL
+    let closed = false
+    try { closed = await window.api.notesClosedSince(notesPath, since) } catch (_) { /* keep polling */ }
+    if (closed) {
+      // /close-session wrote a fresh wrap-up → already Closed, just kill.
+      clearInterval(iv); ending.delete(sid); killTerminal(sid)
+    } else if (waited >= TIMEOUT) {
+      // No fresh wrap-up (nothing new / plan mode): stamp a direct close → still Closed.
+      clearInterval(iv); ending.delete(sid)
+      endNow(sid, notesPath, '[no new work to summarise — closed from the dashboard]')
+    }
+  }, POLL)
 }
 
 // Is there a live (alive, possibly-backgrounded) terminal for this session?
@@ -255,11 +350,11 @@ function hasLiveTerminal(sessionId) {
   return terminals.has(sessionId)
 }
 
-function toggleEmbeddedTerminal(sessionId, cwd, restartSlug = '') {
+function toggleEmbeddedTerminal(sessionId, cwd, restartSlug = '', notesPath = '') {
   if (terminalVisible && activeTerminalSession === sessionId) {
     hideTerminalPane()   // background it (pty stays alive); "End session ✕" kills
   } else {
-    openTerminalPane(sessionId, cwd, restartSlug)
+    openTerminalPane(sessionId, cwd, restartSlug, '', notesPath)
   }
 }
 
@@ -282,6 +377,7 @@ if (termPaneEl && 'ResizeObserver' in window) {
 
 window.toggleEmbeddedTerminal = toggleEmbeddedTerminal
 window.openTerminalPane = openTerminalPane
+window.terminalKeyForNotes = terminalKeyForNotes
 window.hideTerminalPane = hideTerminalPane
 window.closeTerminalPane = closeTerminalPane
 window.hasLiveTerminal = hasLiveTerminal

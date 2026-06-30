@@ -86,6 +86,26 @@
         .then((res) => ({ ok: true, ...(res || {}) }))
         .catch((e) => ({ ok: false, error: String(e) })),
 
+    // ── Has the session's notes.md been freshly /close-session'd since `since` (ms)? ──
+    // Polled by the embedded "End session" button after it injects /close-session, to
+    // know when the AI wrap-up has been written (then it kills the pty).
+    notesClosedSince: (notesPath, since) =>
+      invoke('notes_closed_since', { notesPath: notesPath || '', sinceMs: since || 0 }).catch(() => false),
+    // Stamp a close marker directly into notes.md (guaranteed-close fallback when
+    // /close-session produced no fresh wrap-up). Moves the session to Closed.
+    closeSession: (notesPath) =>
+      invoke('close_session', { notesPath: notesPath || '' }).then(() => ({ ok: true })).catch((e) => ({ ok: false, error: String(e) })),
+
+    // ── Session skills installer (src-tauri/src/skills.rs) ──
+    // status: which bundled skills are already in ~/.claude/skills (drives the banner).
+    skillsStatus: () => invoke('skills_status').catch(() => ({ installed: true, present: [], missing: [], differs: [] })),
+    // install(force): copy bundled skills → ~/.claude/skills (force overwrites existing),
+    // seed a default config if absent, pre-create category folders. Returns the report.
+    installSkills: (force) =>
+      invoke('install_skills', { force: !!force })
+        .then((r) => ({ ok: true, ...(r || {}) }))
+        .catch((e) => ({ ok: false, error: String(e) })),
+
     // ── Detach into its own window + pin (src-tauri/src/lib.rs) ──
     detachSession: (key) => invoke('detach_session', { key }),
     setAlwaysOnTop: (flag) => invoke('set_always_on_top', { flag }).catch(() => false),
