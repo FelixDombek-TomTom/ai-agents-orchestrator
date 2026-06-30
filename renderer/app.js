@@ -304,6 +304,34 @@ async function fetchAndRender(resort = false) {
       sessions = [...active, ...stale]
     } else {
       sessions = await window.api.getHistoricalSessions(activeTab)
+      if (activeTab === 'closed') {
+        // Surface UNMANAGED previous chats (discover_sessions) as resumable cards.
+        // Exclude any currently live (they show under Running) or already managed
+        // (same sid in a notes.md). Resume works on a bare {sessionId, cwd} — no
+        // import/adopt needed; the per-card Import button is the opt-in to track one.
+        try {
+          const [discovered, live] = await Promise.all([
+            window.api.discoverSessions(),
+            window.api.getSessions(),
+          ])
+          const liveSids = new Set(live.map(s => s.sessionId).filter(Boolean))
+          const managedSids = new Set(sessions.map(s => s.sessionId).filter(Boolean))
+          const unmanaged = (discovered || [])
+            .filter(d => d.sessionId && !liveSids.has(d.sessionId) && !managedSids.has(d.sessionId))
+            .map(d => ({
+              sessionId: d.sessionId,
+              name: d.title || '(untitled session)',
+              cwd: d.cwd || '',
+              category: 'UNMANAGED',
+              state: 'closed',
+              historyStatus: 'closed',
+              notesPath: '',
+              updatedAt: d.mtime ? new Date(d.mtime * 1000).toISOString() : '',
+              unmanaged: true,
+            }))
+          sessions = [...sessions, ...unmanaged]
+        } catch (_) { /* discovery is best-effort — never break the Closed tab */ }
+      }
     }
     window._lastSessions = sessions
     window._lastSelectedKey = selectedKey
@@ -690,7 +718,7 @@ function renderImportList(query) {
     </button>`
   }).join('')
 }
-async function openImportModal() {
+async function openImportModal(presetSid = null) {
   importSelectedSid = null
   importSessions = []
   document.getElementById('import-search').value = ''
@@ -707,8 +735,29 @@ async function openImportModal() {
   importModal.showModal()
   try { importSessions = await window.api.discoverSessions() } catch (_) { importSessions = [] }
   renderImportList('')
+  // Pre-fill when opened from an unmanaged card's Import button: select that session
+  // (so its title seeds the name + Import is enabled), or fall back to the paste field.
+  if (presetSid) {
+    const row = importSessions.find(s => s.sessionId === presetSid)
+    if (row) {
+      importSelectedSid = presetSid
+      const nameEl = document.getElementById('import-name')
+      if (!nameEl.value.trim()) nameEl.value = (row.title || '').replace(/^\(untitled session\)$/, '').slice(0, 60)
+      const el = document.querySelector(`#import-list [data-import-sid="${CSS.escape(presetSid)}"]`)
+      if (el) {
+        document.querySelectorAll('#import-list .import-row.selected').forEach(r => r.classList.remove('selected'))
+        el.classList.add('selected')
+        el.scrollIntoView({ block: 'nearest' })
+      }
+    } else {
+      document.getElementById('import-uid').value = presetSid
+    }
+    hideImportError()
+    updateImportGo()
+  }
 }
-document.getElementById('import-session-btn').addEventListener('click', openImportModal)
+window.openImportModal = openImportModal
+document.getElementById('import-session-btn').addEventListener('click', () => openImportModal())
 document.getElementById('import-cancel').addEventListener('click', () => importModal.close())
 // Escape closes the modal. The search field is type=search, which natively eats
 // Escape (to clear itself) before the dialog's own cancel — so close it explicitly.

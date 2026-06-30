@@ -361,9 +361,9 @@ fn managed_session_ids() -> HashSet<String> {
     ids
 }
 
-/// The most-recent *unmanaged* Claude Code transcripts (`~/.claude/projects/**/<id>.jsonl`
-/// with no managing notes.md) — fuel for the "Import a session" picker. Capped to the
-/// 30 newest by mtime (the picker is for recent work; older ones aren't the use case).
+/// All *unmanaged* Claude Code transcripts (`~/.claude/projects/**/<id>.jsonl` with no
+/// managing notes.md), newest first by mtime — fuel for the "Import a session" picker
+/// and the unmanaged cards in the Closed tab. (A date filter may narrow this later.)
 #[tauri::command(async)]
 pub fn discover_sessions() -> Vec<Value> {
     let projects = home().join(".claude").join("projects");
@@ -411,7 +411,7 @@ pub fn discover_sessions() -> Vec<Value> {
         }
     }
     rows.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime)); // newest first
-    rows.into_iter().take(30).map(|(_, v)| v).collect()
+    rows.into_iter().map(|(_, v)| v).collect()
 }
 
 /// Extract a markdown section body: text between "## <heading>\n" and the next "## ".
