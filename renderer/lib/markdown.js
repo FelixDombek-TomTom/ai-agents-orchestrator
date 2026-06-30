@@ -14,13 +14,19 @@
   const DATE_RE = /\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?(?:\s*UTC)?/
 
   function applyInlineMarkdown(text) {
-    return text
-      .replace(/~~(.*?)~~/g, '<s>$1</s>')
-      .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-      // Single-asterisk italic — after bold so `**` is already consumed. (No `_italic_`:
-      // it would wreck snake_case identifiers like `team_field`.)
-      .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>')
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
+    // Split on inline-code spans and apply emphasis only to the non-code parts, so
+    // *, **, ~~ inside `backticks` stay literal. (Content is HTML-escaped by the caller.)
+    return text.split(/(`[^`]+`)/g).map((seg) => {
+      if (seg.length > 1 && seg.startsWith('`') && seg.endsWith('`')) {
+        return `<code>${seg.slice(1, -1)}</code>`
+      }
+      return seg
+        .replace(/~~(.*?)~~/g, '<s>$1</s>')
+        .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+        // Single-asterisk italic — after bold so `**` is already consumed. (No `_italic_`:
+        // it would wreck snake_case identifiers like `team_field`.)
+        .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>')
+    }).join('')
   }
 
   // Uniform "done" rendering for a step written as `~~text~~ — **done** 2026-05-27`,

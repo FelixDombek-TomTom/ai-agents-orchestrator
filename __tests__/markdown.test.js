@@ -80,6 +80,14 @@ describe('renderMarkdown', () => {
     const html = M.renderMarkdown('DONE: ship it')
     expect(html).toContain('done-tag')
   })
+  it('keeps asterisks literal inside inline code', () => {
+    expect(M.renderMarkdown('`a *b* c`')).toBe('<p><code>a *b* c</code></p>')
+    expect(M.renderMarkdown('`*literal*`')).toBe('<p><code>*literal*</code></p>')
+  })
+  it('renders emphasis OUTSIDE code while leaving code spans literal', () => {
+    expect(M.renderMarkdown('*i* then `*x*` then **b**'))
+      .toBe('<p><em>i</em> then <code>*x*</code> then <strong>b</strong></p>')
+  })
   it('renders a fenced code block verbatim (language hint ignored, no inline markdown)', () => {
     const html = M.renderMarkdown('```yaml\nteam: **x** `y`\nkey: val\n```')
     expect(html).toBe('<pre><code>team: **x** `y`\nkey: val</code></pre>')
