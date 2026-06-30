@@ -13,20 +13,59 @@
   const escapeHtml = F.escapeHtml
   const DATE_RE = /\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?(?:\s*UTC)?/
 
+  function applyEmphasis(seg) {
+    return seg
+      .replace(/~~(.*?)~~/g, '<s>$1</s>')
+      .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+      // Single-asterisk italic — after bold so `**` is already consumed. (No `_italic_`:
+      // it would wreck snake_case identifiers like `team_field`.)
+      .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>')
+  }
+
+  // Inline code follows CommonMark's variable-length rule: a span opens on a run of N
+  // backticks and closes on the next run of EXACTLY N, so its content may contain
+  // shorter runs (e.g. ``a `b` c``). One leading + trailing space is stripped when the
+  // content both begins and ends with a space. Emphasis applies only OUTSIDE spans, so
+  // *, **, ~~ stay literal inside code. (Input is HTML-escaped by the caller; escapeHtml
+  // leaves backticks untouched, so we scan them here.)
   function applyInlineMarkdown(text) {
-    // Split on inline-code spans and apply emphasis only to the non-code parts, so
-    // *, **, ~~ inside `backticks` stay literal. (Content is HTML-escaped by the caller.)
-    return text.split(/(`[^`]+`)/g).map((seg) => {
-      if (seg.length > 1 && seg.startsWith('`') && seg.endsWith('`')) {
-        return `<code>${seg.slice(1, -1)}</code>`
+    let out = ''
+    let i = 0
+    const n = text.length
+    while (i < n) {
+      if (text[i] !== '`') {                       // plain run → emphasis
+        let j = i
+        while (j < n && text[j] !== '`') j++
+        out += applyEmphasis(text.slice(i, j))
+        i = j
+        continue
       }
-      return seg
-        .replace(/~~(.*?)~~/g, '<s>$1</s>')
-        .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-        // Single-asterisk italic — after bold so `**` is already consumed. (No `_italic_`:
-        // it would wreck snake_case identifiers like `team_field`.)
-        .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>')
-    }).join('')
+      let j = i                                    // measure the opening backtick run
+      while (j < n && text[j] === '`') j++
+      const len = j - i
+      let k = j                                    // find a closing run of EXACTLY len
+      let close = -1
+      while (k < n) {
+        if (text[k] === '`') {
+          let m = k
+          while (m < n && text[m] === '`') m++
+          if (m - k === len) { close = k; break }
+          k = m                                    // a different-length run is content
+        } else { k++ }
+      }
+      if (close === -1) {                          // unmatched → the run is literal text
+        out += text.slice(i, j)
+        i = j
+        continue
+      }
+      let content = text.slice(j, close)
+      if (content.length >= 2 && content[0] === ' ' && content[content.length - 1] === ' ' && /[^ ]/.test(content)) {
+        content = content.slice(1, -1)             // strip the CommonMark padding spaces
+      }
+      out += `<code>${content}</code>`
+      i = close + len
+    }
+    return out
   }
 
   // Uniform "done" rendering for a step written as `~~text~~ — **done** 2026-05-27`,

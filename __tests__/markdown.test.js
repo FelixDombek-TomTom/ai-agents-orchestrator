@@ -94,6 +94,13 @@ describe('renderMarkdown', () => {
     expect(M.renderMarkdown('*i* then `*x*` then **b**'))
       .toBe('<p><em>i</em> then <code>*x*</code> then <strong>b</strong></p>')
   })
+  it('supports CommonMark variable-length backtick spans (literal backtick inside)', () => {
+    expect(M.renderMarkdown('`` `x` ``')).toBe('<p><code>`x`</code></p>')        // padding stripped
+    expect(M.renderMarkdown('``a `b` c``')).toBe('<p><code>a `b` c</code></p>')  // inner shorter run is content
+  })
+  it('treats an unmatched backtick run as literal text', () => {
+    expect(M.renderMarkdown('a ` b')).toBe('<p>a ` b</p>')
+  })
   it('renders a fenced code block verbatim (language hint ignored, no inline markdown)', () => {
     const html = M.renderMarkdown('```yaml\nteam: **x** `y`\nkey: val\n```')
     expect(html).toBe('<pre><code>team: **x** `y`\nkey: val</code></pre>')
