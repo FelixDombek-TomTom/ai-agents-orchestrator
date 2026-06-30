@@ -136,6 +136,10 @@ describe('renderMarkdown', () => {
     expect(M.renderMarkdown('**``x``**')).toBe('<p><strong><code>x</code></strong></p>')  // bold around double span
     expect(M.renderMarkdown('``a`')).toBe('<p>``a`</p>')                              // no closer of length 2 → literal
     expect(M.applyInlineMarkdown('```a``b```')).toBe('<code>a``b</code>')             // triple span, mid-line
+    // Two adjacent double-backtick spans (each holding a literal backtick) split correctly,
+    // with the separator left as plain text — no mis-pairing of the middle delimiters.
+    expect(M.renderMarkdown('`` `x` ``/`` `y` ``')).toBe('<p><code>`x`</code>/<code>`y`</code></p>')
+    expect(M.renderMarkdown('``a``/``b``')).toBe('<p><code>a</code>/<code>b</code></p>')
   })
   it('renders http(s) markdown links via data-url and rejects other schemes', () => {
     expect(M.renderMarkdown('[docs](https://x.y/a)')).toBe('<p><a class="md-link" data-url="https://x.y/a">docs</a></p>')
