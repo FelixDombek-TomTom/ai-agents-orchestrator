@@ -171,6 +171,10 @@ pub fn pty_spawn(
     // xterm.js is an xterm-256color terminal — say so explicitly (rather than
     // inheriting whatever the host advertised).
     cmd.env("TERM", "xterm-256color");
+    // Some interactive rc setups `exec` a different shell (e.g. ~/.bashrc execs zsh),
+    // which discards the `-ilc` resume command. Such guards conventionally skip the exec
+    // when this marker is set, so the command runs after the rc loads PATH (nvm/mise/…).
+    cmd.env("MARKER_JUNIE_TERMINAL", "1");
     if let Some(home) = dirs::home_dir() {
         cmd.cwd(home);
     }

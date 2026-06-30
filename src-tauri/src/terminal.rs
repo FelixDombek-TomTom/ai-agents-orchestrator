@@ -181,13 +181,20 @@ const KNOWN_TERMINALS: &[&str] = &[
     "gnome-terminal", "konsole", "xfce4-terminal", "kitty", "alacritty", "foot", "xterm",
 ];
 
-/// Build the argv to run `cmd` in `bin`, keeping the window open after the command
-/// exits (`; exec bash`) to match the macOS `do script` behaviour. Each terminal has
-/// its own "run this program" flag. `cmd` is passed as a single `bash -lc` argument
-/// (never re-interpolated), so the caller's shell-quoting is preserved — no injection.
+/// Build the argv to run `cmd` in `bin`. Runs the user's own `shell` as an INTERACTIVE
+/// LOGIN shell so their full rc loads (PATH via nvm/mise/etc. — a plain `-lc` skips
+/// ~/.bashrc/~/.zshrc, so tools like `claude` aren't found), then keeps the window open
+/// with a trailing interactive shell. `cmd` is a single `-ilc` argument (never
+/// re-interpolated), so the caller's shell-quoting is preserved — no injection.
+///
+/// MARKER_JUNIE_TERMINAL=1 is set via an `env` prefix (NOT process env: gnome-terminal
+/// routes through gnome-terminal-server, which may not carry our environment). Some rc
+/// setups `exec` another shell for interactive sessions (e.g. ~/.bashrc execs zsh), which
+/// would discard the `-c` command; such guards skip the exec when this is set. It's
+/// unset before the trailing shell so the kept-open window is the user's normal shell.
 #[cfg(not(target_os = "macos"))]
-fn terminal_argv(bin: &str, cmd: &str) -> Vec<String> {
-    let script = format!("{cmd}; exec bash");
+fn terminal_argv(bin: &str, shell: &str, cmd: &str) -> Vec<String> {
+    let script = format!("{cmd}; unset MARKER_JUNIE_TERMINAL; exec {shell} -il");
     let head: Vec<&str> = match bin {
         "gnome-terminal" => vec![bin, "--"],
         "xfce4-terminal" => vec![bin, "-x"],
@@ -197,7 +204,10 @@ fn terminal_argv(bin: &str, cmd: &str) -> Vec<String> {
         _ => vec![bin, "-e"],
     };
     let mut v: Vec<String> = head.into_iter().map(String::from).collect();
-    v.extend(["bash".to_string(), "-lc".to_string(), script]);
+    v.extend([
+        "env".to_string(), "MARKER_JUNIE_TERMINAL=1".to_string(),
+        shell.to_string(), "-ilc".to_string(), script,
+    ]);
     v
 }
 
@@ -248,7 +258,8 @@ pub(crate) fn launch_in_terminal(cmd: &str) -> Result<(), String> {
             KNOWN_TERMINALS.join(", ")
         )
     })?;
-    let argv = terminal_argv(&bin, cmd);
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+    let argv = terminal_argv(&bin, &shell, cmd);
     std::process::Command::new(&argv[0])
         .args(&argv[1..])
         .spawn()
@@ -275,13 +286,15 @@ mod tests {
 
     #[test]
     fn terminal_argv_per_terminal_exec_flags() {
-        assert_eq!(terminal_argv("gnome-terminal", "echo hi"),
-                   vec!["gnome-terminal", "--", "bash", "-lc", "echo hi; exec bash"]);
-        assert_eq!(terminal_argv("konsole", "X"),   vec!["konsole", "-e", "bash", "-lc", "X; exec bash"]);
-        assert_eq!(terminal_argv("xterm", "X"),     vec!["xterm", "-e", "bash", "-lc", "X; exec bash"]);
-        assert_eq!(terminal_argv("alacritty", "X"), vec!["alacritty", "-e", "bash", "-lc", "X; exec bash"]);
-        assert_eq!(terminal_argv("kitty", "X"),     vec!["kitty", "bash", "-lc", "X; exec bash"]);
-        assert_eq!(terminal_argv("foot", "X"),      vec!["foot", "bash", "-lc", "X; exec bash"]);
-        assert_eq!(terminal_argv("xfce4-terminal", "X"), vec!["xfce4-terminal", "-x", "bash", "-lc", "X; exec bash"]);
+        let sh = "/bin/bash";
+        let s = "X; unset MARKER_JUNIE_TERMINAL; exec /bin/bash -il";
+        let m = "MARKER_JUNIE_TERMINAL=1";
+        assert_eq!(terminal_argv("gnome-terminal", sh, "X"), vec!["gnome-terminal", "--", "env", m, sh, "-ilc", s]);
+        assert_eq!(terminal_argv("konsole", sh, "X"),        vec!["konsole", "-e", "env", m, sh, "-ilc", s]);
+        assert_eq!(terminal_argv("xterm", sh, "X"),          vec!["xterm", "-e", "env", m, sh, "-ilc", s]);
+        assert_eq!(terminal_argv("alacritty", sh, "X"),      vec!["alacritty", "-e", "env", m, sh, "-ilc", s]);
+        assert_eq!(terminal_argv("kitty", sh, "X"),          vec!["kitty", "env", m, sh, "-ilc", s]);
+        assert_eq!(terminal_argv("foot", sh, "X"),           vec!["foot", "env", m, sh, "-ilc", s]);
+        assert_eq!(terminal_argv("xfce4-terminal", sh, "X"), vec!["xfce4-terminal", "-x", "env", m, sh, "-ilc", s]);
     }
 }
