@@ -1700,5 +1700,9 @@ button.ticket-tag:hover { color: var(--accent); background: rgba(var(--accent-rg
 .detail-msg { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 6px; background: rgba(var(--tint), 0.05); border-left: 2px solid var(--card-border); }
 .detail-msg-assistant { border-left-color: rgba(var(--accent-rgb), 0.6); }
 .detail-msg-role { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-tertiary); }
-.detail-msg-text { font-size: 12px; color: var(--text-secondary); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.detail-msg-text { font-size: 12px; color: var(--text-secondary); line-height: 1.45; word-break: break-word; }
+.detail-msg-text p { margin: 0; }
+.detail-msg-text p + p { margin-top: 4px; }
+.detail-msg-text ul, .detail-msg-text ol { margin: 2px 0; padding-left: 18px; }
+.detail-msg-text code { font-family: var(--font-mono, monospace); font-size: 11px; background: rgba(var(--tint), 0.1); padding: 0 3px; border-radius: 3px; }
 .detail-msgs-empty { font-size: 12px; color: var(--text-tertiary); font-style: italic; }

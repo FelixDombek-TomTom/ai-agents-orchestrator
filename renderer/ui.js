@@ -782,7 +782,9 @@ async function loadMessages(sid) {
   const html = rows.length
     ? rows.map(m => {
         const who = m.role === 'user' ? 'You' : 'Claude'
-        return `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><span class="detail-msg-role">${who}</span><span class="detail-msg-text">${escapeHtml(truncate(m.text, 280))}</span></div>`
+        // renderMarkdown escapes HTML first (XSS-safe on arbitrary transcript text) and
+        // emits block elements, so the text wrapper is a div, not a span.
+        return `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><span class="detail-msg-role">${who}</span><div class="detail-msg-text">${renderMarkdown(truncate(m.text, 280))}</div></div>`
       }).join('')
     : '<div class="detail-msgs-empty">No messages.</div>'
   _msgCache = { sid, html }
