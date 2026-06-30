@@ -1696,9 +1696,11 @@ button.ticket-tag:hover { color: var(--accent); background: rgba(var(--accent-rg
 .skills-banner .sb-dismiss:hover { color: var(--text-primary); background: rgba(var(--tint), 0.08); }
 
 /* Recent-messages preview in the detail panel (last few transcript turns) */
-.detail-messages { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
-.detail-msg { padding: 6px 8px; border-radius: 6px; background: rgba(var(--tint), 0.05); }
-/* User turns: a slightly lighter gray so they read distinctly from Claude's (no labels). */
+/* The preview is one panel matching the meta / last-update field above it. */
+.detail-messages { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto;
+  padding: 12px 14px; background: var(--card-bg); border: 0.5px solid var(--card-border); border-radius: var(--radius); }
+.detail-msg { padding: 6px 8px; border-radius: 6px; }   /* no own background — transparent on the panel */
+/* User turns keep a slightly lighter gray so they read distinctly from Claude's (no labels). */
 .detail-msg-user { background: rgba(var(--tint), 0.1); }
 .detail-msg-text { font-size: 12px; color: var(--text-secondary); line-height: 1.45; word-break: break-word; }
 .detail-msg-text p { margin: 0; }
