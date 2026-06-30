@@ -784,7 +784,7 @@ async function loadMessages(sid) {
     // escapes HTML first (XSS-safe on arbitrary transcript text) and emits block
     // elements, so the text wrapper is a div. Full text (no truncation).
     ? rows.map(m =>
-        `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><div class="detail-msg-text">${renderMarkdown(m.text, { detectDone: false })}</div></div>`
+        `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><div class="detail-msg-text">${renderMarkdown(m.text, { strikeDone: false })}</div></div>`
       ).join('')
     : '<div class="detail-msgs-empty">No messages.</div>'
   _msgCache = { sid, html }

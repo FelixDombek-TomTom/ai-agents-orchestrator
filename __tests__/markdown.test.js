@@ -79,6 +79,12 @@ describe('renderMarkdown', () => {
   it('detectDone still strikes a done step by default (notes)', () => {
     const html = M.renderMarkdown('DONE: ship it')
     expect(html).toContain('done-tag')
+    expect(html).toContain('<s>')
+  })
+  it('strikeDone:false keeps the green done mark but drops the strikethrough (preview)', () => {
+    const html = M.renderMarkdown('DONE: ship it', { strikeDone: false })
+    expect(html).toContain('done-tag')
+    expect(html).not.toContain('<s>')
   })
   it('keeps asterisks literal inside inline code', () => {
     expect(M.renderMarkdown('`a *b* c`')).toBe('<p><code>a *b* c</code></p>')
@@ -96,6 +102,10 @@ describe('renderMarkdown', () => {
     const html = M.renderMarkdown('```\n<img src=x onerror=alert(1)>\n```')
     expect(html).not.toContain('<img')
     expect(html).toContain('&lt;img')
+  })
+  it('preserves literal backticks inside a fenced code block', () => {
+    expect(M.renderMarkdown('```\nlet s = `hi`\narr = [`a`, `b`]\n```'))
+      .toBe('<pre><code>let s = `hi`\narr = [`a`, `b`]</code></pre>')
   })
   it('still renders an unterminated fence (clipped message)', () => {
     expect(M.renderMarkdown('```\nhalf a block')).toBe('<pre><code>half a block</code></pre>')

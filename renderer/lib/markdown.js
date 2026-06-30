@@ -32,7 +32,7 @@
   // Uniform "done" rendering for a step written as `~~text~~ — **done** 2026-05-27`,
   // `Text — done <date>`, `DONE: text`, or `**done**`. Returns inner HTML, or null
   // if the content is not a completed step.
-  function doneInner(content) {
+  function doneInner(content, strike = true) {
     const isDone =
       /^\s*DONE\b[:.\-–—\s]/i.test(content) ||
       /~~.+?~~/.test(content) ||
@@ -52,15 +52,16 @@
       .replace(/^[\s—–-]+|[\s—–-]+$/g, '')
       .trim()
 
-    return `<span class="done-tag">✓ done</span> <s>${applyInlineMarkdown(escapeHtml(rest))}</s>` +
+    const body = applyInlineMarkdown(escapeHtml(rest))
+    return `<span class="done-tag">✓ done</span> ${strike ? `<s>${body}</s>` : body}` +
       (date ? ` <span class="done-date">${escapeHtml(date)}</span>` : '')
   }
 
   // { cls, html } for a list item / paragraph. `detectDone` enables the notes.md
   // "done step" rendering (✓ + strikethrough); off for arbitrary prose (e.g. message
   // previews) where a line mentioning "done" must not be struck through.
-  function renderItemContent(content, detectDone = true) {
-    const done = detectDone ? doneInner(content) : null
+  function renderItemContent(content, detectDone = true, strikeDone = true) {
+    const done = detectDone ? doneInner(content, strikeDone) : null
     return done !== null
       ? { cls: ' class="step-done"', html: done }
       : { cls: '', html: applyInlineMarkdown(escapeHtml(content)) }
@@ -69,6 +70,7 @@
   function renderMarkdown(raw, opts) {
     if (!raw) return ''
     const detectDone = !(opts && opts.detectDone === false)
+    const strikeDone = !(opts && opts.strikeDone === false)
     const lines = raw.split('\n')
     const out = []
     let inOl = false
@@ -94,17 +96,17 @@
       if (numberedMatch) {
         closeUl()
         if (!inOl) { out.push('<ol>'); inOl = true }
-        const { cls, html } = renderItemContent(numberedMatch[2], detectDone)
+        const { cls, html } = renderItemContent(numberedMatch[2], detectDone, strikeDone)
         out.push(`<li${cls}>${html}</li>`)
       } else if (subBulletMatch) {
         if (!inUl) { out.push('<ul>'); inUl = true }
-        const { cls, html } = renderItemContent(subBulletMatch[1], detectDone)
+        const { cls, html } = renderItemContent(subBulletMatch[1], detectDone, strikeDone)
         out.push(`<li${cls}>${html}</li>`)
       } else {
         closeUl()
         closeOl()
         if (line.trim()) {
-          const { cls, html } = renderItemContent(line, detectDone)
+          const { cls, html } = renderItemContent(line, detectDone, strikeDone)
           out.push(`<p${cls}>${html}</p>`)
         }
       }
