@@ -64,4 +64,19 @@ describe('renderMarkdown', () => {
   it('returns empty string for empty input', () => {
     expect(M.renderMarkdown('')).toBe('')
   })
+  it('renders a fenced code block verbatim (language hint ignored, no inline markdown)', () => {
+    const html = M.renderMarkdown('```yaml\nteam: **x** `y`\nkey: val\n```')
+    expect(html).toBe('<pre><code>team: **x** `y`\nkey: val</code></pre>')
+  })
+  it('escapes HTML inside a fenced code block', () => {
+    const html = M.renderMarkdown('```\n<img src=x onerror=alert(1)>\n```')
+    expect(html).not.toContain('<img')
+    expect(html).toContain('&lt;img')
+  })
+  it('still renders an unterminated fence (clipped message)', () => {
+    expect(M.renderMarkdown('```\nhalf a block')).toBe('<pre><code>half a block</code></pre>')
+  })
+  it('keeps rendering markdown after a closed fence', () => {
+    expect(M.renderMarkdown('```\ncode\n```\n**after**')).toBe('<pre><code>code</code></pre><p><strong>after</strong></p>')
+  })
 })

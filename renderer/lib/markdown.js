@@ -61,10 +61,22 @@
     const out = []
     let inOl = false
     let inUl = false
+    let inFence = false
+    let fence = []
     const closeUl = () => { if (inUl) { out.push('</ul>'); inUl = false } }
     const closeOl = () => { if (inOl) { out.push('</ol>'); inOl = false } }
+    // Fenced code block: lines between ``` markers, rendered verbatim (escaped, no
+    // inline markdown). The opening fence's language hint (```yaml) is ignored.
+    const flushFence = () => { out.push(`<pre><code>${escapeHtml(fence.join('\n'))}</code></pre>`); fence = []; inFence = false }
 
     for (const line of lines) {
+      const isFenceMarker = /^\s*```/.test(line)
+      if (inFence) {
+        if (isFenceMarker) flushFence()   // closing fence
+        else fence.push(line)
+        continue
+      }
+      if (isFenceMarker) { closeUl(); closeOl(); inFence = true; fence = []; continue }   // opening fence
       const numberedMatch = line.match(/^(\d+)\. (.*)/)
       const subBulletMatch = line.match(/^ {2,}- (.*)/)
       if (numberedMatch) {
@@ -87,6 +99,7 @@
     }
     closeUl()
     closeOl()
+    if (inFence) flushFence()   // unterminated fence (e.g. a clipped message) — render what we have
     return out.join('')
   }
 
