@@ -17,6 +17,9 @@
     return text
       .replace(/~~(.*?)~~/g, '<s>$1</s>')
       .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+      // Single-asterisk italic — after bold so `**` is already consumed. (No `_italic_`:
+      // it would wreck snake_case identifiers like `team_field`.)
+      .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>')
       .replace(/`([^`]+)`/g, '<code>$1</code>')
   }
 
@@ -47,16 +50,19 @@
       (date ? ` <span class="done-date">${escapeHtml(date)}</span>` : '')
   }
 
-  // { cls, html } for a list item / paragraph, done-aware.
-  function renderItemContent(content) {
-    const done = doneInner(content)
+  // { cls, html } for a list item / paragraph. `detectDone` enables the notes.md
+  // "done step" rendering (✓ + strikethrough); off for arbitrary prose (e.g. message
+  // previews) where a line mentioning "done" must not be struck through.
+  function renderItemContent(content, detectDone = true) {
+    const done = detectDone ? doneInner(content) : null
     return done !== null
       ? { cls: ' class="step-done"', html: done }
       : { cls: '', html: applyInlineMarkdown(escapeHtml(content)) }
   }
 
-  function renderMarkdown(raw) {
+  function renderMarkdown(raw, opts) {
     if (!raw) return ''
+    const detectDone = !(opts && opts.detectDone === false)
     const lines = raw.split('\n')
     const out = []
     let inOl = false
@@ -82,17 +88,17 @@
       if (numberedMatch) {
         closeUl()
         if (!inOl) { out.push('<ol>'); inOl = true }
-        const { cls, html } = renderItemContent(numberedMatch[2])
+        const { cls, html } = renderItemContent(numberedMatch[2], detectDone)
         out.push(`<li${cls}>${html}</li>`)
       } else if (subBulletMatch) {
         if (!inUl) { out.push('<ul>'); inUl = true }
-        const { cls, html } = renderItemContent(subBulletMatch[1])
+        const { cls, html } = renderItemContent(subBulletMatch[1], detectDone)
         out.push(`<li${cls}>${html}</li>`)
       } else {
         closeUl()
         closeOl()
         if (line.trim()) {
-          const { cls, html } = renderItemContent(line)
+          const { cls, html } = renderItemContent(line, detectDone)
           out.push(`<p${cls}>${html}</p>`)
         }
       }

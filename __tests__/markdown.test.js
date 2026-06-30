@@ -64,6 +64,22 @@ describe('renderMarkdown', () => {
   it('returns empty string for empty input', () => {
     expect(M.renderMarkdown('')).toBe('')
   })
+  it('renders single-asterisk italic (without eating bold)', () => {
+    expect(M.renderMarkdown('an *italic* word')).toBe('<p>an <em>italic</em> word</p>')
+    expect(M.renderMarkdown('**bold** and *it*')).toBe('<p><strong>bold</strong> and <em>it</em></p>')
+  })
+  it('does NOT italicize snake_case underscores', () => {
+    expect(M.renderMarkdown('team_and_communities_field')).toBe('<p>team_and_communities_field</p>')
+  })
+  it('detectDone:false leaves a "done" line un-struck (message preview)', () => {
+    const html = M.renderMarkdown('- done with the migration', { detectDone: false })
+    expect(html).not.toContain('done-tag')
+    expect(html).not.toContain('<s>')
+  })
+  it('detectDone still strikes a done step by default (notes)', () => {
+    const html = M.renderMarkdown('DONE: ship it')
+    expect(html).toContain('done-tag')
+  })
   it('renders a fenced code block verbatim (language hint ignored, no inline markdown)', () => {
     const html = M.renderMarkdown('```yaml\nteam: **x** `y`\nkey: val\n```')
     expect(html).toBe('<pre><code>team: **x** `y`\nkey: val</code></pre>')
