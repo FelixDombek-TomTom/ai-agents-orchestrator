@@ -291,8 +291,8 @@ fn message_text(content: Option<&Value>) -> String {
 
 /// The last `limit` user/assistant text messages of a session's transcript, for the
 /// detail-panel preview (like "last activity", but the recent few). Read-only; skips
-/// sub-agent sidechains, tool-only turns, and injected command/system noise. Each
-/// message text is capped so the payload stays small.
+/// sub-agent sidechains, tool-only turns, and injected command/system noise. Messages
+/// are returned in full (only the COUNT is limited).
 #[tauri::command(async)]
 pub fn session_messages(session_id: String, limit: usize) -> Vec<Value> {
     if session_id.is_empty()
@@ -333,7 +333,7 @@ pub fn session_messages(session_id: String, limit: usize) -> Vec<Value> {
         let ts = ev.get("timestamp").and_then(Value::as_str).unwrap_or("");
         msgs.push(json!({
             "role": role,
-            "text": text.chars().take(1000).collect::<String>(),
+            "text": text,   // full message — the preview shows the last few turns in full
             "ts": ts,
         }));
     }

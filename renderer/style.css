@@ -1697,9 +1697,9 @@ button.ticket-tag:hover { color: var(--accent); background: rgba(var(--accent-rg
 
 /* Recent-messages preview in the detail panel (last few transcript turns) */
 .detail-messages { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
-.detail-msg { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 6px; background: rgba(var(--tint), 0.05); border-left: 2px solid var(--card-border); }
-.detail-msg-assistant { border-left-color: rgba(var(--accent-rgb), 0.6); }
-.detail-msg-role { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-tertiary); }
+.detail-msg { padding: 6px 8px; border-radius: 6px; background: rgba(var(--tint), 0.05); }
+/* User turns: a slightly lighter gray so they read distinctly from Claude's (no labels). */
+.detail-msg-user { background: rgba(var(--tint), 0.1); }
 .detail-msg-text { font-size: 12px; color: var(--text-secondary); line-height: 1.45; word-break: break-word; }
 .detail-msg-text p { margin: 0; }
 .detail-msg-text p + p { margin-top: 4px; }

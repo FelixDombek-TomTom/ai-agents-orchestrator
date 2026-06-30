@@ -780,12 +780,12 @@ async function loadMessages(sid) {
   let rows = []
   try { rows = await window.api.sessionMessages(sid, 8) } catch (_) { rows = [] }
   const html = rows.length
-    ? rows.map(m => {
-        const who = m.role === 'user' ? 'You' : 'Claude'
-        // renderMarkdown escapes HTML first (XSS-safe on arbitrary transcript text) and
-        // emits block elements, so the text wrapper is a div, not a span.
-        return `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><span class="detail-msg-role">${who}</span><div class="detail-msg-text">${renderMarkdown(truncate(m.text, 280))}</div></div>`
-      }).join('')
+    // No role label — user vs assistant is conveyed by the background. renderMarkdown
+    // escapes HTML first (XSS-safe on arbitrary transcript text) and emits block
+    // elements, so the text wrapper is a div. Full text (no truncation).
+    ? rows.map(m =>
+        `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><div class="detail-msg-text">${renderMarkdown(m.text)}</div></div>`
+      ).join('')
     : '<div class="detail-msgs-empty">No messages.</div>'
   _msgCache = { sid, html }
   const el = document.getElementById('detail-messages')
