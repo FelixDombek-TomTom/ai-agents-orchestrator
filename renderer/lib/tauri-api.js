@@ -22,6 +22,7 @@
     getHistoricalAll: () => invoke('get_historical_sessions_all'),
     // Unmanaged transcripts (no notes.md) for the "Import a session" picker.
     discoverSessions: () => invoke('discover_sessions'),
+    sessionMessages: (sessionId, limit) => invoke('session_messages', { sessionId, limit }),
     openExternal: (url) => invoke('open_external', { url }),
     openPath: (p) => invoke('open_path', { path: p }),
     openInTerminal: (cwd, sessionId) => invoke('open_in_terminal', { cwd: cwd || '', sessionId }),

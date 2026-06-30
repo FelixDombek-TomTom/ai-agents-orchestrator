@@ -261,6 +261,87 @@ fn is_title_noise(s: &str) -> bool {
         || t.to_lowercase().contains("system-reminder")
 }
 
+/// Locate a session's transcript file `~/.claude/projects/**/<sid>.jsonl`.
+fn find_transcript_path(sid: &str) -> Option<PathBuf> {
+    let projects = home().join(".claude").join("projects");
+    for d in fs::read_dir(&projects).ok()?.flatten() {
+        let p = d.path().join(format!("{sid}.jsonl"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Plain text of a message `content` field: a bare string, or the concatenation of
+/// the `text` blocks of an array (tool_use / tool_result / image blocks contribute
+/// nothing, so tool-only turns yield "").
+fn message_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The last `limit` user/assistant text messages of a session's transcript, for the
+/// detail-panel preview (like "last activity", but the recent few). Read-only; skips
+/// sub-agent sidechains, tool-only turns, and injected command/system noise. Messages
+/// are returned in full (only the COUNT is limited).
+#[tauri::command(async)]
+pub fn session_messages(session_id: String, limit: usize) -> Vec<Value> {
+    if session_id.is_empty()
+        || !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Vec::new();
+    }
+    let path = match find_transcript_path(&session_id) {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let mut msgs: Vec<Value> = Vec::new();
+    for line in content.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let ev: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if ev.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue; // sub-agent turn, not part of this conversation
+        }
+        let role = match ev.get("type").and_then(Value::as_str) {
+            Some("user") => "user",
+            Some("assistant") => "assistant",
+            _ => continue,
+        };
+        let text = message_text(ev.get("message").and_then(|m| m.get("content")));
+        let text = text.trim();
+        if text.is_empty() || is_title_noise(text) {
+            continue; // tool-only turn or injected command/system noise
+        }
+        let ts = ev.get("timestamp").and_then(Value::as_str).unwrap_or("");
+        msgs.push(json!({
+            "role": role,
+            "text": text,   // full message — the preview shows the last few turns in full
+            "ts": ts,
+        }));
+    }
+    let keep = limit.clamp(1, 50);
+    let start = msgs.len().saturating_sub(keep);
+    msgs.split_off(start)
+}
+
 /// A transcript's title + launch dir + whether to skip it. The title is the first
 /// genuine user prompt (past the injected noise above); `skip` is set for transcripts
 /// that aren't real interactive sessions — slash-command / skill one-off runs (the
@@ -361,9 +442,9 @@ fn managed_session_ids() -> HashSet<String> {
     ids
 }
 
-/// The most-recent *unmanaged* Claude Code transcripts (`~/.claude/projects/**/<id>.jsonl`
-/// with no managing notes.md) — fuel for the "Import a session" picker. Capped to the
-/// 30 newest by mtime (the picker is for recent work; older ones aren't the use case).
+/// All *unmanaged* Claude Code transcripts (`~/.claude/projects/**/<id>.jsonl` with no
+/// managing notes.md), newest first by mtime — fuel for the "Import a session" picker
+/// and the unmanaged cards in the Closed tab. (A date filter may narrow this later.)
 #[tauri::command(async)]
 pub fn discover_sessions() -> Vec<Value> {
     let projects = home().join(".claude").join("projects");
@@ -411,7 +492,7 @@ pub fn discover_sessions() -> Vec<Value> {
         }
     }
     rows.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime)); // newest first
-    rows.into_iter().take(30).map(|(_, v)| v).collect()
+    rows.into_iter().map(|(_, v)| v).collect()
 }
 
 /// Extract a markdown section body: text between "## <heading>\n" and the next "## ".
@@ -1072,10 +1153,27 @@ fn bucket_by_status(all: Vec<Value>) -> Value {
 mod tests {
     use super::{
         bucket_by_status, date_to_days, discover_meta_lines, extract_pr_urls, lead_date,
-        is_resumable_sid, notes_records_session, parse_frontmatter, pick_pr_url,
+        is_resumable_sid, message_text, notes_records_session, parse_frontmatter, pick_pr_url,
         reopened_after_close, root_for_notes_path, session_history_info, Transcript,
     };
     use serde_json::json;
+
+    #[test]
+    fn message_text_handles_string_array_and_tool_only() {
+        // Bare string content.
+        assert_eq!(message_text(Some(&json!("hello"))), "hello");
+        // Array: only `text` blocks contribute, joined by newline.
+        let arr = json!([
+            {"type": "text", "text": "line 1"},
+            {"type": "tool_use", "name": "Bash"},
+            {"type": "text", "text": "line 2"}
+        ]);
+        assert_eq!(message_text(Some(&arr)), "line 1\nline 2");
+        // Tool-only turn (no text blocks) → empty, so it's skipped from the preview.
+        let tool_only = json!([{"type": "tool_result", "content": "x"}]);
+        assert_eq!(message_text(Some(&tool_only)), "");
+        assert_eq!(message_text(None), "");
+    }
 
     #[test]
     fn is_resumable_sid_accepts_uuid_rejects_placeholder() {

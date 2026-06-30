@@ -71,6 +71,9 @@ python3 "$SKILLS_DST/lib/aoconfig.py" categories | while IFS= read -r cat; do
   mkdir -p "$base" && echo "  $base"
 done
 
+# 5. Register the OS launcher entry (menu / Launchpad) for this checkout.
+bash "$HERE/scripts/register-desktop-entry.sh" || true
+
 echo
 echo "✓ Done. Edit categories/colors/paths in the app's Settings (⚙), or in $CONFIG."
 echo "→ Optional: install the Superpowers plugin for git-worktree support:"
