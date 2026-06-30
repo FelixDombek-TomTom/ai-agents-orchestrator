@@ -784,7 +784,7 @@ async function loadMessages(sid) {
     // escapes HTML first (XSS-safe on arbitrary transcript text) and emits block
     // elements, so the text wrapper is a div. Full text (no truncation).
     ? rows.map(m =>
-        `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><div class="detail-msg-text">${renderMarkdown(m.text, { strikeDone: false })}</div></div>`
+        `<div class="detail-msg detail-msg-${m.role === 'user' ? 'user' : 'assistant'}"><div class="detail-msg-text">${renderMarkdown(m.text, { strikeDone: false, tildeDone: false })}</div></div>`
       ).join('')
     : '<div class="detail-msgs-empty">No messages.</div>'
   _msgCache = { sid, html }
@@ -1031,8 +1031,8 @@ function installDelegatedHandlers() {
   if (delegationInstalled) return
   delegationInstalled = true
   document.body.addEventListener('click', e => {
-    const url = e.target.closest('.pill[data-url], .ticket-chip[data-url]')
-    if (url) { window.api.openExternal(url.dataset.url); return }
+    const url = e.target.closest('.pill[data-url], .ticket-chip[data-url], .md-link[data-url]')
+    if (url) { e.preventDefault(); window.api.openExternal(url.dataset.url); return }
 
     const infoBtn = e.target.closest('[data-info-pop]')
     if (infoBtn) {

@@ -101,6 +101,48 @@ describe('renderMarkdown', () => {
   it('treats an unmatched backtick run as literal text', () => {
     expect(M.renderMarkdown('a ` b')).toBe('<p>a ` b</p>')
   })
+  it('renders bold/italic/strike wrapping inline code (emphasis spans the code span)', () => {
+    const o = { detectDone: false }   // isolate emphasis from notes "done" detection
+    expect(M.renderMarkdown('**`code`**', o)).toBe('<p><strong><code>code</code></strong></p>')
+    expect(M.renderMarkdown('*`code`*', o)).toBe('<p><em><code>code</code></em></p>')
+    expect(M.renderMarkdown('~~`code`~~', o)).toBe('<p><s><code>code</code></s></p>')
+    expect(M.renderMarkdown('**bold `mid` end**', o)).toBe('<p><strong>bold <code>mid</code> end</strong></p>')
+    expect(M.renderMarkdown('**`*x*`**', o)).toBe('<p><strong><code>*x*</code></strong></p>')
+  })
+  it('does not emphasize space-flanked stray delimiters', () => {
+    const o = { detectDone: false }
+    expect(M.renderMarkdown('2 * 3 and 4 * 5', o)).toBe('<p>2 * 3 and 4 * 5</p>')
+    expect(M.renderMarkdown('a ** b ** c', o)).toBe('<p>a ** b ** c</p>')
+    expect(M.renderMarkdown('x ~~ y ~~ z', o)).toBe('<p>x ~~ y ~~ z</p>')
+  })
+  it('tildeDone:false (preview) — ~~ is plain strike; explicit done still gets the green mark', () => {
+    const o = { strikeDone: false, tildeDone: false }
+    expect(M.renderMarkdown('~~struck~~', o)).toBe('<p><s>struck</s></p>')   // not a done item
+    const done = M.renderMarkdown('DONE: ship it', o)
+    expect(done).toContain('done-tag')
+    expect(done).not.toContain('<s>')
+  })
+  it('escapes HTML inside inline code and emphasis', () => {
+    expect(M.renderMarkdown('`<div> && x`')).toBe('<p><code>&lt;div&gt; &amp;&amp; x</code></p>')
+    expect(M.renderMarkdown('**<b>**')).toBe('<p><strong>&lt;b&gt;</strong></p>')
+  })
+  it('does not collide placeholders with bare digits', () => {
+    expect(M.renderMarkdown('value 0 and 1 here')).toBe('<p>value 0 and 1 here</p>')
+  })
+  it('handles more double-backtick / variable-length cases', () => {
+    expect(M.renderMarkdown('``code``')).toBe('<p><code>code</code></p>')
+    expect(M.renderMarkdown('`a``b`')).toBe('<p><code>a``b</code></p>')              // single span over a double run
+    expect(M.renderMarkdown('``a *b* c``')).toBe('<p><code>a *b* c</code></p>')       // asterisks literal inside
+    expect(M.renderMarkdown('**``x``**')).toBe('<p><strong><code>x</code></strong></p>')  // bold around double span
+    expect(M.renderMarkdown('``a`')).toBe('<p>``a`</p>')                              // no closer of length 2 → literal
+    expect(M.applyInlineMarkdown('```a``b```')).toBe('<code>a``b</code>')             // triple span, mid-line
+  })
+  it('renders http(s) markdown links via data-url and rejects other schemes', () => {
+    expect(M.renderMarkdown('[docs](https://x.y/a)')).toBe('<p><a class="md-link" data-url="https://x.y/a">docs</a></p>')
+    expect(M.renderMarkdown('[**bold** link](https://x.y)')).toBe('<p><a class="md-link" data-url="https://x.y"><strong>bold</strong> link</a></p>')
+    expect(M.renderMarkdown('[q](https://x.y/?a=1&b=2)')).toBe('<p><a class="md-link" data-url="https://x.y/?a=1&amp;b=2">q</a></p>')  // & escaped in attr
+    expect(M.renderMarkdown('[bad](javascript:alert(1))')).toBe('<p>[bad](javascript:alert(1))</p>')  // non-http → literal
+  })
   it('renders a fenced code block verbatim (language hint ignored, no inline markdown)', () => {
     const html = M.renderMarkdown('```yaml\nteam: **x** `y`\nkey: val\n```')
     expect(html).toBe('<pre><code>team: **x** `y`\nkey: val</code></pre>')

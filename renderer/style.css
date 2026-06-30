@@ -1708,6 +1708,8 @@ button.ticket-tag:hover { color: var(--accent); background: rgba(var(--accent-rg
 .detail-msg-text p + p { margin-top: 4px; }
 .detail-msg-text ul, .detail-msg-text ol { margin: 2px 0; padding-left: 18px; }
 .detail-msg-text code { font-family: var(--font-mono, monospace); font-size: 11px; background: rgba(var(--tint), 0.1); padding: 0 3px; border-radius: 3px; }
+/* Markdown links anywhere in the detail pane (previews, goal, next steps). */
+#detail-info-pane .md-link { color: var(--accent); text-decoration: underline; cursor: pointer; }
 /* Fenced code blocks (```…```) anywhere in the detail pane — messages, goal, next steps. */
 #detail-info-pane pre { margin: 4px 0; padding: 8px 10px; background: rgba(var(--tint), 0.08); border-radius: 6px; overflow-x: auto; }
 #detail-info-pane pre code { display: block; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; line-height: 1.45; white-space: pre; background: none; padding: 0; border-radius: 0; }
