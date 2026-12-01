@@ -7,35 +7,28 @@
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="xterm.css">
   <!-- Apply saved theme + accent before first paint (no flash). Full logic in app.js. -->
-  <script>
-    try {
-      var t = localStorage.getItem('csm.theme'); if (t) document.documentElement.dataset.theme = t
-      var d = localStorage.getItem('csm.density'); if (d) document.documentElement.dataset.density = d
-      var lt = localStorage.getItem('csm.lookTint'); if (lt) document.documentElement.style.setProperty('--look-tint', lt)
-      var la = localStorage.getItem('csm.lookTintA'); if (la) document.documentElement.style.setProperty('--look-tint-a', la)
-      if (localStorage.getItem('csm.compactChrome') === '1') document.documentElement.classList.add('compact-chrome')
-      var a = localStorage.getItem('csm.accent')
-      if (a && /^#[0-9a-f]{6}$/i.test(a)) {
-        var n = parseInt(a.slice(1), 16)
-        document.documentElement.style.setProperty('--accent', a)
-        document.documentElement.style.setProperty('--accent-rgb', ((n>>16)&255) + ', ' + ((n>>8)&255) + ', ' + (n&255))
-        var lum = 0.299*((n>>16)&255) + 0.587*((n>>8)&255) + 0.114*(n&255)
-        document.documentElement.style.setProperty('--on-accent', lum > 150 ? '#16171b' : '#ffffff')
-      }
-    } catch (e) { /* ignore */ }
-  </script>
+  <script src="theme-boot.js"></script>
 </head>
 <body class="mode-list">
   <div class="titlebar" data-tauri-drag-region>
     <span class="titlebar-title" data-tauri-drag-region>AI Agents Orchestrator</span>
     <div class="titlebar-actions">
       <button class="new-session-btn" id="new-session-btn" title="Start a new session">＋ <span class="btn-label">New</span></button>
-      <button class="new-session-btn ghost" id="import-session-btn" title="Import an existing Claude Code session into the dashboard">＋ <span class="btn-label">Import</span></button>
       <div class="view-toggle">
         <button class="view-btn active" data-view="list" title="List view">☰ <span class="btn-label">List</span></button>
-        <button class="view-btn" data-view="cards" title="Cards view">▦ <span class="btn-label">Cards</span></button>
         <button class="view-btn" data-view="board" title="Board view"><svg class="view-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="M15 3v18"/></svg> <span class="btn-label">Board</span></button>
       </div>
+      <!-- Sync all: the per-card Sync for every open session with a ticket or a PR, in one
+           click — one gh batch, then the agents one at a time (app.js runSyncAll). -->
+      <!-- Brutus, in side-panel mode only (brutus.js toggles `hidden`); in bubble mode the
+           bubble is the entry point. -->
+      <button class="bru-tb" id="brutus-btn" hidden data-mod-key title="Brutus (⌘K to ask quickly)"><span class="bru-pet"></span><span class="bru-tb-name">Brutus</span><span class="bru-kbd" data-mod-key>⌘K</span></button>
+      <button class="icon-btn" id="sync-all-btn" title="Sync tickets and pull requests of every open session" aria-label="Sync all open sessions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 6.36 2.64L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9 9 0 0 1-6.36-2.64L3 16"/><path d="M3 21v-5h5"/></svg><span class="btn-label">Sync all</span></button>
+      <!-- Pinned skills: up to five, filled from the user's own ~/.claude/skills. Only one
+           empty "+" shows at a time; right-click a filled one to replace or unpin it.
+           Global ones run headless from home; the per-session set lives in the detail
+           panel, where a session to run against actually exists. -->
+      <div class="pin-slots" id="pin-global"></div>
       <button class="icon-btn" id="settings-btn" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
     </div>
   </div>
@@ -43,13 +36,15 @@
   <!-- First-launch nudge: shown by app.js (maybeShowSkillsBanner) only when the
        bundled session skills aren't yet in ~/.claude/skills. Dismissible. -->
   <div id="skills-banner" class="skills-banner" hidden></div>
+  <!-- Sync all progress and receipt (app.js runSyncAll). Same shape as the skills notice. -->
+  <div id="sync-banner" class="skills-banner" hidden></div>
 
   <!-- New-session backoffice: collects inputs, then launches `claude` + /start-session
        in iTerm. The app writes nothing itself (ADR-001/012). -->
   <dialog id="new-session-modal" class="modal">
     <form method="dialog" class="modal-form" id="new-session-form">
       <h2 class="modal-title">Start a new session</h2>
-      <p class="modal-hint">Launches <code>claude</code> in iTerm and runs <code>/start-session</code>. The session files are created by Claude Code, not this app.</p>
+      <p class="modal-hint" id="ns-intro">Launches <code>claude</code> in iTerm and runs <code>/start-session</code>. The session files are created by Claude Code, not this app.</p>
 
       <!-- Space picker — shown only when more than one space is configured (toggled in
            app.js). Filters the category list to that space's categories, and decides
@@ -58,6 +53,15 @@
         <span>Space</span>
         <select id="ns-space"></select>
       </label>
+
+      <!-- Agent picker — shown only when Codex or Copilot is installed too (app.js,
+           fillAgentChoice), so a Claude-only machine sees the form it always had. -->
+      <label class="modal-field" id="ns-agent-field" hidden>
+        <span>Agent</span>
+        <select id="ns-agent"></select>
+        <small class="field-hint" id="ns-agent-hint" hidden></small>
+      </label>
+
 
       <label class="modal-field">
         <span>Category</span>
@@ -75,19 +79,20 @@
         <input id="ns-ticket" type="text" placeholder="PROJ-1234" autocomplete="off" spellcheck="false">
       </label>
 
-      <!-- Optional: start the session ON an existing branch in an existing repo.
-           /start-session then detects the checked-out branch and syncs it. -->
+      <!-- Optional: the folder the session opens in. ANY folder — a checkout, a notes
+           tree, a scratch directory. Only Branch requires it to be a git checkout. -->
       <label class="modal-field">
-        <span>Repo <em>(optional — start from an existing checkout)</em></span>
+        <span>Start in <em>(optional — the folder this session opens in)</em></span>
         <div class="path-row">
-          <input id="ns-repo" type="text" placeholder="(none — uses the category root)" autocomplete="off" spellcheck="false">
-          <button type="button" class="modal-btn path-browse" data-browse="ns-repo">Browse…</button>
+          <input id="ns-startin" type="text" placeholder="(none — uses the space root)" autocomplete="off" spellcheck="false">
+          <button type="button" class="modal-btn path-browse" data-browse="ns-startin">Browse…</button>
         </div>
       </label>
 
-      <label class="modal-field">
-        <span>Branch <em>(optional — checked out in that repo)</em></span>
+      <label class="modal-field" id="ns-branch-field">
+        <span>Branch <em>(optional — needs a git checkout above)</em></span>
         <input id="ns-branch" type="text" placeholder="feat/my-branch" autocomplete="off" spellcheck="false">
+        <span class="field-hint field-warn">Starting <strong>inside a repo</strong> also runs <code>git fetch</code> and <strong>rebases the branch onto <code>origin</code></strong> — with Branch blank it uses the branch you are already on. Pick a folder outside any repo, or leave <strong>Start in</strong> blank, to skip git entirely.</span>
       </label>
 
       <!-- REVIEW only: the GitHub PR being reviewed → shows a GitHub icon to open it. -->
@@ -98,7 +103,7 @@
 
       <!-- Open destination: Embedded (in-app terminal) vs external Terminal. Shares the
            same sticky pref (csm.openIn) as Resume/Restart; populated on open in app.js. -->
-      <div class="modal-field">
+      <div class="modal-field" id="ns-dest-field">
         <span>Open in</span>
         <div id="ns-dest"></div>
       </div>
@@ -111,50 +116,185 @@
     </form>
   </dialog>
 
-  <!-- Import: adopt an existing (unmanaged) Claude Code session. Picks from the most
-       recent transcripts, then launches `claude --resume <id>` + /import-session (the skill
-       writes the notes.md; the app only launches — ADR-012). -->
-  <dialog id="import-modal" class="modal">
+  <!-- Edit a session's references. One dialog for every editable field, replacing the
+       per-field ✎ buttons that crowded the detail toolbar. Writes go through
+       set_pr_links / set_tickets (ADR-013 guards); everything else on a session is
+       owned by its notes.md and the skills. -->
+  <!-- Skill picker: fills one pinned slot. Lists what is installed under ~/.claude/skills,
+       the app's own set included (flagged, since those are locked). -->
+  <dialog id="skill-pick-modal" class="modal">
     <div class="modal-form">
-      <h2 class="modal-title">Import a session</h2>
-      <p class="modal-hint">Adopt an existing Claude Code session the dashboard isn't tracking yet. Pick one — it resumes and gets a <code>notes.md</code> so it shows up like a managed session.</p>
-      <input id="import-search" class="search-field" type="search" placeholder="Search recent sessions…" spellcheck="false" autocomplete="off">
-      <div id="import-list" class="import-list"></div>
-      <!-- Import a session that isn't in the recent list — paste its ID directly. When
-           filled, it overrides the selection above (populated in app.js). -->
-      <label class="modal-field">
-        <span class="modal-label">…or paste a session ID</span>
-        <input id="import-uid" type="text" placeholder="session ID — imports one not listed above" autocomplete="off" spellcheck="false">
-      </label>
-      <!-- Space picker — shown only when more than one space is configured (toggled in
-           app.js). Filters the category list + decides which space the import lands under. -->
-      <label class="modal-field" id="import-space-field" hidden>
-        <span class="modal-label">Space</span>
-        <select id="import-space"></select>
-      </label>
-      <label class="modal-field">
-        <span class="modal-label">Category</span>
-        <select id="import-category"></select>
-      </label>
-      <label class="modal-field">
-        <span class="modal-label">Name</span>
-        <input id="import-name" type="text" placeholder="short name for this session" maxlength="120" autocomplete="off" spellcheck="false">
-      </label>
-      <!-- Open destination: Embedded (in-app terminal) vs external Terminal — shares the
-           same sticky pref (csm.openIn) as +New / Resume; populated on open in app.js. -->
-      <div class="modal-field">
-        <span class="modal-label">Open in</span>
-        <div id="import-dest"></div>
-      </div>
-      <div id="import-error" class="modal-error" hidden></div>
+      <h2 class="modal-title">Pin a skill</h2>
+      <p class="modal-hint" id="skill-pick-hint">Runs in this session when its terminal is open and idle, headless otherwise.</p>
+      <input type="search" id="skill-pick-search" class="modal-input" placeholder="Filter…" autocomplete="off" spellcheck="false">
+      <div class="skill-pick-list" id="skill-pick-list"></div>
       <div class="modal-actions">
-        <button type="button" class="modal-btn" id="import-cancel">Cancel</button>
-        <button type="button" class="modal-btn primary" id="import-go" disabled>Import ↗</button>
+        <button type="button" class="btn-ghost" id="skill-pick-clear">Clear slot</button>
+        <button type="button" class="btn-ghost" id="skill-pick-cancel">Cancel</button>
       </div>
     </div>
   </dialog>
 
-  <!-- Settings: edits the shared config (roots, categories, Obsidian, Jira). The
+  <dialog id="edit-refs-modal" class="modal">
+    <div class="modal-form">
+      <h2 class="modal-title">Edit session details</h2>
+      <p class="modal-hint">One entry per line — the first is the one shown on the card. Leave a box empty to clear it.</p>
+      <label class="modal-field">
+        <span class="modal-label">Tickets</span>
+        <textarea id="edit-tickets" rows="3" spellcheck="false" autocomplete="off" placeholder="FEAT-1842"></textarea>
+      </label>
+      <label class="modal-field">
+        <span class="modal-label">Pull requests</span>
+        <textarea id="edit-prs" rows="3" spellcheck="false" autocomplete="off" placeholder="https://github.com/owner/repo/pull/123"></textarea>
+      </label>
+      <div id="edit-refs-error" class="modal-error" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="modal-btn" id="edit-refs-cancel">Cancel</button>
+        <button type="button" class="modal-btn primary" id="edit-refs-save">Save</button>
+      </div>
+    </div>
+  </dialog>
+
+  <template id="tpl-density">
+  <div class="density-layout">
+    <div class="density-choices">
+      <button type="button" class="density-opt" data-density-choice="detailed">Detailed<small>everything + icons</small></button>
+      <button type="button" class="density-opt" data-density-choice="compact">Compact<small>title + icons</small></button>
+      <button type="button" class="density-opt" data-density-choice="minimal">Minimal<small>title only</small></button>
+    </div>
+    <div class="density-preview-col">
+      <div class="density-preview" aria-hidden="true">
+        <div class="list-card idle">
+          <div class="list-card-header">
+            <span class="status-dot idle"></span>
+            <span class="list-card-name">refactor-auth-flow</span>
+          </div>
+          <div class="list-card-preview">Implemented token refresh; tests green</div>
+          <div class="list-card-next">↪ wire up the logout redirect</div>
+          <div class="list-card-foot">
+            <div class="card-icons">
+              <span class="act"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.414 2.414 0 0 0 3.414 0l6.586-6.586a2.414 2.414 0 0 0 0-3.414z"/><circle cx="7.5" cy="7.5" r="1.2"/></svg></span>
+              <span class="act"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></span>
+              <span class="act"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></svg></span>
+            </div>
+            <span class="age-pill">↻ 14:32</span>
+          </div>
+        </div>
+      </div>
+    </div>
+</template>
+
+  <!-- First-run setup. Three steps, and only the last one writes: step 1 shows what was
+       found on the machine, step 2 builds the taxonomy the import needs (a category the
+       config does not carry is refused, and the seed ships a space pointing at ~/work),
+       step 3 is the single import pass. It is the app's only import path on purpose —
+       once a session is tracked there is no reason to start the next one outside the
+       dashboard. Settings keeps the way back in for anyone who skipped. -->
+  <dialog id="onb-modal" class="modal modal-wide">
+    <div class="modal-form">
+      <h2 class="modal-title" id="onb-title">Bring your sessions in</h2>
+      <div class="onb-steps" id="onb-steps"></div>
+
+      <!-- 1. The taxonomy, first: import_session_headless refuses a category the config
+              does not carry, and the seed ships "Work" pointing at ~/work. -->
+      <section class="onb-step" id="onb-step-1">
+        <p class="modal-hint">A <strong>space</strong> is the folder your session notes live under. A <strong>category</strong> sorts them inside it, and its colour is how you pick a session out of a long list at a glance. Set these up first — the next step files each session into them.</p>
+        <div class="onb-group-label">Spaces</div>
+        <div id="onb-spaces"></div>
+        <button type="button" class="modal-btn" id="onb-add-space">+ Add a space</button>
+        <div class="onb-group-label">Categories</div>
+        <div id="onb-cats"></div>
+        <button type="button" class="modal-btn" id="onb-add-cat">+ Add a category</button>
+
+        <div class="onb-group-label">The rest — all optional, all changeable later in Settings</div>
+        <label class="modal-field">
+          <span class="modal-label">Ticket tracker URL</span>
+          <input id="onb-ticket" type="text" placeholder="https://your-org.atlassian.net/browse/" autocomplete="off" spellcheck="false">
+          <span class="field-hint">Turns a ticket key on a card into a link. Paste the part that comes before the key.</span>
+        </label>
+        <div class="modal-field">
+          <span class="modal-label">Card density</span>
+          <div class="density-slot" data-density-slot></div>
+        </div>
+        <div class="modal-error" id="onb-issues" hidden></div>
+      </section>
+
+      <!-- 2. The sessions, each with its OWN destination. Still writes nothing. -->
+      <section class="onb-step" id="onb-step-2" hidden>
+        <p class="modal-hint">The Claude Code sessions already on this machine that the dashboard isn't tracking. Tick the ones you still work on and say where each one belongs — the newest few are ticked for you, and nothing is written until the last step.</p>
+        <div class="onb-list" id="onb-sessions"></div>
+        <button type="button" class="modal-btn onb-more" id="onb-more" hidden>Load more</button>
+        <p class="modal-hint" id="onb-picked"></p>
+        <div class="modal-error" id="onb-unroutable" hidden></div>
+      </section>
+
+      <!-- 3. The single write pass. -->
+      <section class="onb-step" id="onb-step-3" hidden>
+        <p class="modal-hint" id="onb-target-hint"></p>
+        <div class="onb-list" id="onb-jobs"></div>
+        <p class="modal-hint" id="onb-progress"></p>
+      </section>
+
+      <!-- 4. What makes the buttons work at all: the skills, plus the two hooks. -->
+      <section class="onb-step" id="onb-step-4" hidden>
+        <p class="modal-hint">
+          The dashboard's buttons — ＋ New, Resume, Close, Sync — don't do the work themselves.
+          Each one opens Claude Code on one of this app's <strong>session skills</strong>, and the
+          skill is what writes your <code>notes.md</code>. They live in
+          <code>~/.claude/skills/</code> alongside your own, and only the names this app ships are
+          ever touched — anything else of yours is invisible to it.
+        </p>
+        <div class="onb-space-block" id="onb-skills-block">
+          <div class="onb-kv"><span id="onb-skills-state">Checking…</span>
+            <button type="button" class="modal-btn" id="onb-skills-install" hidden>Install skills</button>
+          </div>
+        </div>
+
+        <label class="modal-field">
+          <span>Model for sessions the app opens</span>
+          <select id="onb-model"></select>
+          <span class="field-hint">Leave it on <strong>Follow my Claude Code setting</strong> and the app
+            sends no <code>--model</code> at all, so <code>claude</code> uses the default from your own
+            <code>settings.json</code>. Pick one here to override that, for sessions this app starts.</span>
+        </label>
+
+        <p class="modal-hint">
+          Six <strong>hooks</strong> close gaps the skills can't see from inside a session — the skill
+          guard, auto-save, a line before each compaction, the /learn habit, PR attach, the learn nudge.
+          Sessions started from this app already run all seven. Enabling them here extends that to
+          sessions you start from a terminal:
+        </p>
+        <div class="onb-list" id="onb-hooks"></div>
+        <label class="modal-field">
+          <span>Model for <code>/advisor</code></span>
+          <select id="onb-advisor"></select>
+          <span class="field-hint">Claude Code's own setting (<code>advisorModel</code>), not this app's —
+            it decides which model answers <code>/advisor</code> and has nothing to do with the sessions
+            the dashboard launches. Changing it goes through the same preview and backup as the hooks.</span>
+        </label>
+        <div class="onb-kv">
+          <button type="button" class="modal-btn" id="onb-hooks-wire" hidden>Apply to settings.json…</button>
+        </div>
+        <div id="onb-hooks-preview" hidden>
+          <p class="modal-hint" id="onb-hooks-preview-hint"></p>
+          <pre class="onb-pre" id="onb-hooks-diff"></pre>
+          <div class="onb-kv">
+            <button type="button" class="modal-btn primary" id="onb-hooks-apply">Write it</button>
+            <button type="button" class="modal-btn" id="onb-hooks-cancel">Cancel</button>
+          </div>
+        </div>
+        <div class="modal-error" id="onb-hooks-error" hidden></div>
+      </section>
+
+      <div class="modal-actions">
+        <button type="button" class="modal-btn" id="onb-skip">Skip for now</button>
+        <button type="button" class="modal-btn" id="onb-back" hidden>Back</button>
+        <button type="button" class="modal-btn primary" id="onb-next">Next</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings: edits the shared config (roots, categories, knowledge notes, Jira). The
        app DOES write here (~/.config/ai-agents-orchestrator/config.json) — this is the
        one write the dashboard makes; session files under ~/.claude stay read-only. -->
   <dialog id="settings-modal" class="modal modal-wide">
@@ -164,12 +304,14 @@
       <div class="settings-tabs">
         <nav class="settings-nav">
           <button type="button" class="settings-tab active" data-settings-tab="general">General</button>
+          <button type="button" class="settings-tab" data-settings-tab="models">Models</button>
           <button type="button" class="settings-tab" data-settings-tab="appearance">Appearance</button>
           <button type="button" class="settings-tab" data-settings-tab="shortcuts">Shortcuts</button>
           <button type="button" class="settings-tab" data-settings-tab="terminal">Terminal</button>
           <button type="button" class="settings-tab" data-settings-tab="board">Board</button>
           <button type="button" class="settings-tab" data-settings-tab="categories">Categories</button>
           <button type="button" class="settings-tab" data-settings-tab="integrations">Integrations</button>
+          <button type="button" class="settings-tab" data-settings-tab="assistant">AI Companion</button>
         </nav>
 
         <div class="settings-panels">
@@ -179,6 +321,20 @@
             <div class="settings-section">
               <div id="set-space-list" class="settings-space-list"></div>
               <button type="button" class="modal-btn" id="set-add-space">＋ Space</button>
+            </div>
+            <div class="settings-section">
+              <label class="modal-field checkbox-field">
+                <input id="set-dock-status" type="checkbox">
+                <span>Status dot on the Dock icon</span>
+                <em class="modal-hint">Red with the number of sessions waiting for your answer, orange with the number of busy ones, and the plain icon when neither. Counts every running session, whatever tab or search is showing.</em>
+              </label>
+            </div>
+            <div class="settings-section">
+              <label class="modal-field checkbox-field">
+                <input id="set-update-check" type="checkbox">
+                <span>Check for new versions</span>
+                <em class="modal-hint">At launch and at most every six hours, the app asks GitHub whether a newer release exists. It is the only call the app makes on its own; nothing is installed until you click Install.</em>
+              </label>
             </div>
             <div class="settings-section">
               <div class="modal-field">
@@ -191,11 +347,78 @@
             </div>
             <div class="settings-section">
               <div class="modal-field">
-                <span>Session skills <em>— installs / refreshes the <code>/start-session</code>… skills into <code>~/.claude/skills</code></em></span>
+                <span>First-run setup <em>— walks through your spaces, categories and colours, and brings in Claude Code sessions this machine already has; the only place the dashboard adopts a session started outside it</em></span>
                 <div class="path-row">
-                  <button type="button" class="modal-btn" id="set-install-skills">Install / update skills</button>
+                  <button type="button" class="modal-btn" id="set-onboarding">Re-run first-time setup…</button>
                 </div>
               </div>
+            </div>
+            <div class="settings-section">
+              <div class="modal-field">
+                <span>Doctor <em>— checks the session registry, the notes files and the running processes, and lists what it can repair; nothing is changed until you pick it</em></span>
+                <div class="path-row">
+                  <button type="button" class="modal-btn" id="set-doctor">Check the session store…</button>
+                </div>
+              </div>
+            </div>
+            <div class="settings-section">
+              <div class="modal-field">
+                <span>Clean <em>— reviews every closed and archived session by age, and proposes what to archive or delete; you pick, it never sweeps on its own</em></span>
+                <div class="path-row">
+                  <button type="button" class="modal-btn" id="set-clean">Review old sessions…</button>
+                </div>
+              </div>
+            </div>
+            <div class="settings-section">
+              <div class="modal-field">
+                <span>Session skills <em>— brings the app's own <code>/start-session</code>… skills in <code>~/.claude/skills</code> to this version. They are the app's and read-only; for different behaviour, copy one under another name</em></span>
+                <div class="path-row">
+                  <button type="button" class="modal-btn" id="set-install-skills">Sync skills to this version</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Models: the main agent and the model each agent runs on (config keys, Save-gated).
+               The Codex and Copilot lists come from the CLIs themselves (agent_catalog). -->
+          <section class="settings-panel" data-settings-panel="models">
+            <div class="settings-section">
+              <label class="modal-field inline-field">
+                <span>Main agent</span>
+                <select id="set-main-agent">
+                  <option value="claude">Claude Code</option>
+                  <option value="codex">Codex</option>
+                  <option value="copilot">Copilot</option>
+                </select>
+              </label>
+              <p class="modal-hint">The agent <strong>＋ New</strong> starts with. You can still pick another one for a session.</p>
+            </div>
+            <div class="settings-section">
+              <label class="modal-field inline-field">
+                <span>Claude Code</span>
+                <!-- Blank sends no --model, so `claude` uses ~/.claude/settings.json.
+                     Options are filled from window.CLAUDE_MODELS (app.js). -->
+                <select id="set-model"></select>
+              </label>
+              <p class="modal-hint agent-status" id="set-claude-status"></p>
+              <label class="modal-field inline-field">
+                <span>Codex</span>
+                <select id="set-codex-model-pick"></select>
+              </label>
+              <label class="modal-field inline-field model-typed" hidden>
+                <span>Model name</span>
+                <input id="set-codex-model" type="text" placeholder="e.g. gpt-6-sol" spellcheck="false" autocomplete="off">
+              </label>
+              <p class="modal-hint agent-status" id="set-codex-status"></p>
+              <label class="modal-field inline-field">
+                <span>Copilot</span>
+                <select id="set-copilot-model-pick"></select>
+              </label>
+              <label class="modal-field inline-field model-typed" hidden>
+                <span>Model name</span>
+                <input id="set-copilot-model" type="text" placeholder="e.g. claude-opus-5.5" spellcheck="false" autocomplete="off">
+              </label>
+              <p class="modal-hint agent-status" id="set-copilot-status"></p>
             </div>
           </section>
 
@@ -207,6 +430,8 @@
                 <span>Theme</span>
                 <div class="view-toggle theme-toggle">
                   <button type="button" class="view-btn" data-theme-choice="dark">Dark</button>
+                  <button type="button" class="view-btn" data-theme-choice="dusk">Dusk</button>
+                  <button type="button" class="view-btn" data-theme-choice="mist">Mist</button>
                   <button type="button" class="view-btn" data-theme-choice="light">Light</button>
                 </div>
               </label>
@@ -236,36 +461,9 @@
                    (2/3) that inherits the global data-density and morphs on click. -->
               <div class="modal-field">
                 <span>Card density</span>
-                <div class="density-layout">
-                  <div class="density-choices">
-                    <button type="button" class="density-opt" data-density-choice="detailed">Detailed<small>everything + icons</small></button>
-                    <button type="button" class="density-opt" data-density-choice="compact">Compact<small>title + icons</small></button>
-                    <button type="button" class="density-opt" data-density-choice="minimal">Minimal<small>title only</small></button>
-                  </div>
-                  <div class="density-preview-col">
-                    <div class="density-preview" aria-hidden="true">
-                      <div class="session-card idle">
-                        <div class="session-card-head">
-                          <span class="status-dot idle"></span>
-                          <span class="session-card-name">refactor-auth-flow</span>
-                          <span class="session-card-cat" data-cat="FEAT">FEAT</span>
-                        </div>
-                        <div class="session-card-activity">Implemented token refresh; tests green</div>
-                        <div class="session-card-next">↪ wire up the logout redirect</div>
-                        <div class="session-card-foot">
-                          <div class="card-icons">
-                            <span class="act"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.414 2.414 0 0 0 3.414 0l6.586-6.586a2.414 2.414 0 0 0 0-3.414z"/><circle cx="7.5" cy="7.5" r="1.2"/></svg></span>
-                            <span class="act"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></span>
-                            <span class="act"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></svg></span>
-                          </div>
-                          <span class="session-card-upd">↻ 14:32</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                <div class="density-slot" data-density-slot></div>
                 </div>
               </div>
-            </div>
           </section>
 
           <!-- Shortcuts: remap the single-key actions (localStorage, applies live). -->
@@ -274,6 +472,14 @@
             <div class="settings-section">
               <div id="set-keys" class="keys-list"></div>
               <button type="button" class="modal-btn" id="set-keys-reset">Reset to defaults</button>
+            </div>
+            <!-- Your own shortcuts, on any action (lib/keymap.js, app.js SHORTCUT_ACTIONS). -->
+            <div class="settings-section">
+              <span class="modal-label">Actions</span>
+              <p class="modal-hint">Click <strong>—</strong>, then press a combination with ⌘, Ctrl or ⌥. The session ones act on the selected session. Esc cancels.</p>
+              <p class="field-hint shortcuts-why" id="set-shortcuts-why" aria-live="polite"></p>
+              <div id="set-shortcuts" class="keys-list"></div>
+              <button type="button" class="modal-btn" id="set-shortcuts-reset">Clear all</button>
             </div>
           </section>
 
@@ -295,8 +501,16 @@
             </div>
             <div class="settings-section">
               <label class="modal-field inline-field">
+                <span>Colors</span>
+                <select id="set-term-theme">
+                  <option value="auto">Follow the app theme</option>
+                  <option value="custom">Custom colors</option>
+                </select>
+              </label>
+              <label class="modal-field inline-field">
                 <span>Font</span>
                 <select id="set-term-font">
+                  <option value="sourcecode">Source Code Pro</option>
                   <option value="fira">Fira Code</option>
                   <option value="jetbrains">JetBrains Mono</option>
                   <option value="sfmono">SF Mono</option>
@@ -308,6 +522,7 @@
                 <span>Font size</span>
                 <input id="set-term-size" type="number" min="9" max="20" step="1">
               </label>
+              <p class="modal-hint">Picking a background or text color switches the theme to <strong>Custom colors</strong>.</p>
               <label class="modal-field inline-field">
                 <span>Background</span>
                 <input id="set-term-bg" type="color" class="accent-picker">
@@ -364,13 +579,48 @@
               <div class="settings-section-head">
                 <span>Categories</span>
               </div>
-              <p class="modal-hint">A category mirrors a real folder at <code>&lt;root&gt;/&lt;NAME&gt;</code>. Pick existing folder(s) under your work/personal root (multi-select to add several). The app never creates or renames folders — name &amp; scope are read-only here; only the colour is editable. To rename a category (and move its folder) use the <code>/rename-category</code> skill; removing a row just drops it from the dashboard, the folder stays.</p>
+              <p class="modal-hint">A category mirrors a real folder at <code>&lt;root&gt;/&lt;NAME&gt;</code>. Pick existing folder(s) under one of your spaces (multi-select to add several). The app never creates or renames folders — name is read-only here; only the colour is editable. To rename a category (and move its folder) use the <code>/rename-category</code> skill; removing a row just drops it from the dashboard, the folder stays.</p>
               <div id="set-cat-list" class="settings-cat-list"></div>
               <button type="button" class="modal-btn" id="set-add-cat-folder" title="Pick existing folder(s) under a space to add as categories (multi-select)">＋ Category</button>
             </div>
           </section>
 
-          <!-- Integrations: ticket tracker + Obsidian -->
+          <!-- Integrations: ticket tracker + knowledge notes -->
+          <section class="settings-panel" data-settings-panel="assistant">
+            <div class="settings-section">
+              <label class="modal-field checkbox-field">
+                <input id="set-assistant-enabled" type="checkbox">
+                <span>Show the assistant</span>
+                <em class="modal-hint">Off hides the bubble, the titlebar button and <kbd data-mod-key>⌘K</kbd>, and he never runs. His memory is kept.</em>
+              </label>
+            </div>
+            <div class="settings-section">
+              <label class="modal-field">
+                <span>Name</span>
+                <input id="set-assistant-name" type="text" maxlength="24" placeholder="Brutus" autocomplete="off" spellcheck="false">
+                <small class="field-hint">What he is called in the app, and how he introduces himself.</small>
+              </label>
+            </div>
+            <div class="settings-section">
+              <span class="modal-label">Companion</span>
+              <div class="bru-pets" id="set-assistant-pets" role="radiogroup" aria-label="Companion"></div>
+            </div>
+            <div class="settings-section">
+              <span class="modal-label">Style</span>
+              <div class="bru-sugg" id="set-assistant-styles" role="radiogroup" aria-label="Style"></div>
+              <div class="bru-card" id="set-assistant-sample"></div>
+            </div>
+            <div class="settings-section">
+              <span class="modal-label">Appears as</span>
+              <label class="modal-field checkbox-field"><input type="radio" name="set-assistant-home" value="bubble"><span>Bubble</span><em class="modal-hint">Bottom-right. Right-click it to dock him in the side panel.</em></label>
+              <label class="modal-field checkbox-field"><input type="radio" name="set-assistant-home" value="side"><span>Side panel</span><em class="modal-hint">Docked on the right; the dashboard makes room.</em></label>
+              <p class="modal-hint">Ask quickly from anywhere in the app with <kbd data-mod-key>⌘K</kbd>.</p>
+            </div>
+            <div class="settings-section">
+              <button type="button" class="modal-btn" id="set-assistant-memory">Open his memory</button>
+              <p class="modal-hint">A plain Markdown file he writes to. Edit or empty it whenever you like.</p>
+            </div>
+          </section>
           <section class="settings-panel" data-settings-panel="integrations">
             <div class="settings-section">
               <label class="modal-field">
@@ -382,22 +632,11 @@
             <div class="settings-section">
               <label class="modal-field checkbox-field">
                 <input id="set-obsidian-enabled" type="checkbox">
-                <span>Enable Obsidian vault links</span>
+                <span>Distil session decisions into knowledge notes</span>
+                <em class="modal-hint">Plain Markdown in a folder you choose. Obsidian is one nice way to browse it — not a requirement.</em>
               </label>
-              <label class="modal-field">
-                <span>Work vault path <em>(optional)</em></span>
-                <div class="path-row">
-                  <input id="set-work-vault" type="text" placeholder="(none)" autocomplete="off" spellcheck="false">
-                  <button type="button" class="modal-btn path-browse" data-browse="set-work-vault">Browse…</button>
-                </div>
-              </label>
-              <label class="modal-field">
-                <span>Personal vault path <em>(optional)</em></span>
-                <div class="path-row">
-                  <input id="set-personal-vault" type="text" placeholder="(none)" autocomplete="off" spellcheck="false">
-                  <button type="button" class="modal-btn path-browse" data-browse="set-personal-vault">Browse…</button>
-                </div>
-              </label>
+              <p class="modal-hint">The folder itself is set <strong>per space</strong>, under
+                <em>General → Spaces</em> — one space can keep work notes, another personal ones.</p>
             </div>
           </section>
         </div>
@@ -425,6 +664,55 @@
     </div>
   </dialog>
 
+  <!-- Doctor: a read-only scan, then the repairs the user ticks. Findings arrive
+       already sorted (broken → untidy → info); the informational ones carry no
+       checkbox because there is nothing to apply. -->
+  <dialog id="doctor-modal" class="modal">
+    <div class="modal-form">
+      <h2 class="modal-title">Doctor</h2>
+      <p class="modal-hint" id="doctor-summary">Scanning…</p>
+      <div class="doctor-list" id="doctor-list"></div>
+      <div class="modal-actions">
+        <button type="button" class="modal-btn" id="doctor-close">Close</button>
+        <button type="button" class="modal-btn" id="doctor-rescan">Scan again</button>
+        <button type="button" class="modal-btn primary" id="doctor-repair" disabled>Repair selected</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Clean: an age audit, then the archives and deletions the user ticks. The two
+       thresholds re-run the audit as they change, so the proposal is always the one the
+       numbers on screen describe. -->
+  <dialog id="clean-modal" class="modal">
+    <div class="modal-form">
+      <h2 class="modal-title">Clean up old sessions</h2>
+      <div class="clean-thresholds">
+        <label>Archive after
+          <select id="clean-archive-after">
+            <option value="30" selected>30 days</option>
+            <option value="60">60 days</option>
+            <option value="90">90 days</option>
+          </select>
+          without activity
+        </label>
+        <label>Delete after
+          <select id="clean-delete-after">
+            <option value="90" selected>90 days</option>
+            <option value="180">180 days</option>
+            <option value="365">1 year</option>
+          </select>
+          archived
+        </label>
+      </div>
+      <p class="modal-hint" id="clean-summary">Auditing…</p>
+      <div class="doctor-list" id="clean-list"></div>
+      <div class="modal-actions">
+        <button type="button" class="modal-btn" id="clean-close">Close</button>
+        <button type="button" class="modal-btn primary" id="clean-apply" disabled>Apply selected</button>
+      </div>
+    </div>
+  </dialog>
+
   <div class="layout">
     <!-- ── List view: sidebar + detail ── -->
     <div class="panel-left" id="panel-left">
@@ -441,20 +729,6 @@
     </div>
     <div class="resize-handle" id="resize-handle"></div>
 
-    <!-- ── Cards view: full-width grid ── -->
-    <div class="cards-view" id="cards-view">
-      <div class="cards-topbar">
-        <div class="panel-tabs">
-          <button class="tab-btn active" data-tab="running">Running</button>
-          <button class="tab-btn" data-tab="closed">Closed</button>
-          <button class="tab-btn" data-tab="archived">Archived</button>
-        </div>
-        <input class="search-field cards-search" id="cards-search" type="search" placeholder="Search sessions…" spellcheck="false">
-      </div>
-      <div class="cat-filter" id="cat-filter-cards"></div>
-      <div class="cards-grid" id="cards-grid"></div>
-    </div>
-
     <!-- ── Board view: full-width kanban (global, all states) ── -->
     <div class="board-wrap" id="board-wrap">
       <div class="board-filterbar">
@@ -464,21 +738,34 @@
       <div class="board-view" id="board-view"></div>
     </div>
 
-    <!-- Detail panel: inline (list mode) or sliding drawer (cards mode) -->
+    <!-- Detail panel: inline (list mode) or sliding drawer (board mode) -->
     <div class="panel-detail" id="panel-detail">
       <div id="detail-header"></div>
       <div id="detail-info-pane"><div class="detail-empty">← Select a session</div></div>
       <div id="detail-terminal-pane">
         <div class="terminal-toolbar">
           <span class="terminal-toolbar-title">Terminal</span>
-          <button class="terminal-close-btn" title="Ends the process and closes the terminal"
-                  onclick="window.closeTerminalPane()">End session ✕</button>
+          <div class="terminal-toolbar-actions">
+            <button class="terminal-pause-btn" title="Pause — set aside without closing (kills the terminal, keeps the session in Running)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="9" y1="5" x2="9" y2="19"/><line x1="15" y1="5" x2="15" y2="19"/></svg>
+              Pause
+            </button>
+            <button class="terminal-close-btn" title="Ends the process and closes the terminal">Close session ✕</button>
+          </div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Scrim behind the drawer (cards mode only) -->
+  <!-- Global usage status bar (pinned to bottom) -->
+  <div class="usage-bar" id="usage-bar" hidden>
+    <div class="usage-bar-content">
+      <span class="usage-model" id="usage-model"></span>
+      <div class="usage-bars-group" id="usage-bars-group"></div>
+    </div>
+  </div>
+
+  <!-- Scrim behind the drawer (board mode only) -->
   <div class="scrim" id="scrim"></div>
 
   <script src="lib/tauri-api.js"></script>
@@ -487,11 +774,43 @@
   <script src="lib/markdown.js"></script>
   <script src="lib/categories.js"></script>
   <script src="lib/board-model.js"></script>
-  <script src="ui.js"></script>
-  <script src="terminal.js"></script>
-  <script src="app.js"></script>
-  <script src="board.js"></script>
+  <script src="lib/list-org-model.js"></script>
+  <script src="lib/sort-model.js"></script>
+  <script src="lib/pins-model.js"></script>
+  <script src="lib/drag-list.js"></script>
+  <script src="lib/skills-status-copy.js"></script>
+  <script src="lib/sync-all-model.js"></script>
+  <script src="lib/skill-launch-model.js"></script>
+  <script src="lib/search-model.js"></script>
+  <script src="lib/brutus-model.js"></script>
+  <script src="lib/dock-status-model.js"></script>
+  <script src="lib/pets.js"></script>
+  <script src="lib/keymap.js"></script>
+  <script src="lib/frame-probe.js"></script>
+  <script src="lib/other-models.js"></script>
+  <script src="lib/onboarding-model.js"></script>
   <script src="looks.js"></script>
-  <script src="settings.js"></script>
+  <script src="prstate.js"></script>
+  <script src="ui.js"></script>
+  <script src="lib/term-theme.js"></script>
+  <script src="terminal.js"></script>
+  <!-- Before app.js: boot() calls maybeOpenOnboarding, so it has to exist by then. -->
+  <script src="onboarding.js"></script>
+  <script src="app.js"></script>
+  <script src="brutus.js"></script>
+  <script src="board.js"></script>
+  <script src="settings/core.js"></script>
+  <script src="settings/general.js"></script>
+  <script src="settings/appearance.js"></script>
+  <script src="settings/shortcuts.js"></script>
+  <script src="settings/models.js"></script>
+  <script src="settings/terminal.js"></script>
+  <script src="settings/board.js"></script>
+  <script src="settings/categories.js"></script>
+  <script src="settings/integrations.js"></script>
+  <script src="settings/assistant.js"></script>
+  <script src="lib/clean-model.js"></script>
+  <script src="doctor.js"></script>
+  <script src="clean.js"></script>
 </body>
 </html>

@@ -4,6 +4,8 @@
 # Exit 1 if anything suspicious is found.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Abort outside a repo: the scan below ignores exit codes, so a git failure would pass.
+git rev-parse --is-inside-work-tree >/dev/null
 
 # Patterns for real secret material (not config keys, not placeholders).
 # Each pattern targets a token *value* shape, so referencing an env var name
@@ -20,17 +22,19 @@ patterns=(
 )
 
 # Only scan tracked files (ignores node_modules, dist, etc. via .gitignore).
-files=$(git ls-files)
+# Excluded: files whose tests hold fake tokens on purpose (secaudit detects them).
+exclude=(':(exclude)src-tauri/src/secaudit.rs')
 
 found=0
 for pat in "${patterns[@]}"; do
-  # grep over tracked files; -I skips binaries; -nE extended regex
-  if matches=$(printf '%s\n' "$files" | xargs -I{} grep -InE "$pat" {} 2>/dev/null); then
-    if [ -n "$matches" ]; then
-      echo "❌ Possible secret matching /$pat/:"
-      echo "$matches"
-      found=1
-    fi
+  # -I skips binaries. The pattern goes through -e because one starts with '-'. The exit
+  # status is ignored: grep and xargs return non-zero whenever a file does not match, so
+  # only the output tells a finding. /dev/null keeps grep off stdin when no file is listed.
+  matches=$(git ls-files -z -- . "${exclude[@]}" | xargs -0 grep -InE -e "$pat" -- /dev/null 2>/dev/null || true)
+  if [ -n "$matches" ]; then
+    echo "❌ Possible secret matching /$pat/:"
+    echo "$matches"
+    found=1
   fi
 done
 

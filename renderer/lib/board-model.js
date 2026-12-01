@@ -196,6 +196,12 @@
     const step = n <= 1 ? 0 : Math.min(scheme === 'analogous' ? 22 : 48, (scheme === 'analogous' ? 110 : 210) / (n - 1))
     return hslToHex(h + (i - (n - 1) / 2) * step, S, L)
   }
+  // A fixed palette to pick from by hand: twelve hues round the wheel, a light row then a
+  // deeper one, both inside the band paletteColor keeps to so a pick sits with the rest.
+  function swatches() {
+    const row = (S, L) => Array.from({ length: 12 }, (_, i) => hslToHex(i * 30 + 5, S, L))
+    return row(52, 70).concat(row(50, 52))
+  }
   // The effective colour (hex) for a column: its own .color wins, else the scheme-derived
   // colour for its index, or '' when there's no seed (manual mode).
   function colorForColumn(state, col, index, total) {
@@ -314,6 +320,19 @@
     const tail = [...sessions, ...noteIds, ...groupRefs].filter(id => !seen.has(id))
     return [...ord, ...tail]
   }
+  // The index to pass to moveItem / moveGroup / addToGroup / createGroup for a drop that
+  // the board resolved between two RENDERED items: `beforeRef` is the card it lands above,
+  // `afterRef` the one it lands below (null at either end). A search or filter hides
+  // cards, so the rendered position is not a position in the container's order; this
+  // counts it against the order those mutators splice into, `movingRef` left out.
+  function dropIndex(state, key, movingRef, beforeRef, afterRef) {
+    const full = (isGroupRef(key) ? ((state.order && state.order[key]) || []) : orderedIds(state, key))
+      .filter(x => x !== movingRef)
+    const b = beforeRef ? full.indexOf(beforeRef) : -1
+    if (b >= 0) return b
+    const a = afterRef ? full.indexOf(afterRef) : -1
+    return a >= 0 ? a + 1 : full.length
+  }
   // Same, as {kind, id} for rendering: 'group' | 'session' | 'note'.
   function orderedItems(state, key) {
     const sessionSet = new Set(Object.keys(state.placements))
@@ -413,9 +432,9 @@
   return {
     STORAGE_KEY, DEFAULT_COLUMNS, emptyState, normalize,
     addColumn, renameColumn, removeColumn, moveColumn, setColumnHidden, setColumnColor,
-    setColorScheme, COLOR_SCHEMES, colorForColumn, paletteColor, clearColumnColors,
+    setColorScheme, COLOR_SCHEMES, colorForColumn, paletteColor, swatches, clearColumnColors,
     placeSession, unplaceSession, addNote, updateNote, removeNote, moveItem,
-    toggleUrgent, isUrgent, itemsByColumn, orderedItems, orderedIds,
+    toggleUrgent, isUrgent, itemsByColumn, orderedItems, orderedIds, dropIndex,
     createGroup, addToGroup, removeFromGroup, ungroup, renameGroup, setGroupCollapsed, groupMembers, findGroupOf, moveGroup,
     notesFor,
     load, save,

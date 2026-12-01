@@ -4,18 +4,73 @@
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
-/// Model passed to `claude --model`. `[1m]` selects the 1M-context variant — it is
-/// NOT a glob/regex, so every command embedding this must shell-quote it (otherwise
-/// the shell tries to glob-expand the `[…]` and the launch fails).
-pub const CLAUDE_MODEL: &str = "opus[1m]";
+/// The ` --model <x>` fragment to splice into a `claude` command line, or an empty
+/// string.
+///
+/// Empty is the default, and it means something specific: **send no `--model` at all**,
+/// so `claude` uses whatever the user set in `~/.claude/settings.json`. The app used to
+/// hard-code `opus[1m]` here, which silently overrode that setting on every ＋New,
+/// Resume, Close and Sync — invisible while the two agreed, and a surprise the day they
+/// did not. Choosing a model in Settings opts back in to overriding it, explicitly.
+pub fn model_flag() -> String {
+    model_flag_from(&crate::config::load())
+}
+
+/// Pure half, so the contract that matters — an unset model sends NO flag, rather than
+/// falling back to a hard-coded one — is tested without a config file on disk. A model
+/// like `opus[1m]` must come out shell-quoted: the brackets are a glob to the shell.
+fn model_flag_from(cfg: &serde_json::Value) -> String {
+    let m = cfg
+        .get("claudeModel")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if m.is_empty() {
+        String::new()
+    } else {
+        format!(" --model {}", shell_quote(m))
+    }
+}
 
 struct Session {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: SharedWriter,
     child: Box<dyn Child + Send + Sync>,
+    /// Set for a Codex or Copilot session: the app knows these only through the pty it
+    /// spawned (neither tool keeps a pid registry the way Claude Code does).
+    agent: Option<AgentPty>,
+}
+
+/// The notes of the Codex and Copilot sessions running in an embedded terminal, for the
+/// readers that have no PtyManager at hand (the Closed-tab scan, Brutus): they must not
+/// list a running session as closed. Refreshed on every poll and on every spawn and kill.
+static LIVE_AGENT_NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn set_live_agent_notes(list: &[AgentPty]) {
+    if let Ok(mut v) = LIVE_AGENT_NOTES.lock() {
+        *v = list.iter().map(|a| a.notes_path.clone()).collect();
+    }
+}
+
+pub(crate) fn live_agent_notes() -> Vec<String> {
+    LIVE_AGENT_NOTES.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+/// A Codex or Copilot session running in an embedded terminal.
+#[derive(Clone, Debug)]
+pub(crate) struct AgentPty {
+    pub agent: crate::agents::AgentId,
+    pub notes_path: String,
+    /// Where the CLI was launched: a new Codex session's rollout records it.
+    pub cwd: String,
+    pub spawned_at: std::time::SystemTime,
+    pub pid: u32,
+    /// Known at launch (Resume, Copilot), or once the poll finds a new Codex rollout. Held
+    /// here and not only in the notes, which the agent itself is editing.
+    pub session_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -26,6 +81,44 @@ pub struct PtyManager {
 impl PtyManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reap the embedded children that have already exited.
+    ///
+    /// A pty child that ends on its own — the user typed `exit`, claude quit, something
+    /// killed it from outside — stays in the process table as `<defunct>` until someone
+    /// waits on it, and the app only did that on exit, on close, or on the next attach to
+    /// that same terminal. In between, `kill(pid, 0)` still succeeds on the zombie, so
+    /// the session read as running with no terminal behind it and Resume answered "this
+    /// session is already active" — for a process that was already dead. Called from the
+    /// poll, so the window lasts one tick instead of until the app restarts.
+    pub fn reap_exited(&self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.retain(|_, s| !matches!(s.child.try_wait(), Ok(Some(_))));
+        }
+    }
+
+    /// The Codex and Copilot sessions whose terminal is still running.
+    pub(crate) fn agent_sessions(&self) -> Vec<AgentPty> {
+        let list: Vec<AgentPty> = self
+            .sessions
+            .lock()
+            .map(|m| m.values().filter_map(|s| s.agent.clone()).collect())
+            .unwrap_or_default();
+        set_live_agent_notes(&list);
+        list
+    }
+
+
+    /// Record the id the poll found for the Codex session whose notes these are.
+    pub(crate) fn record_agent_id(&self, notes_path: &str, id: &str) {
+        if let Ok(mut m) = self.sessions.lock() {
+            for s in m.values_mut() {
+                if let Some(a) = s.agent.as_mut().filter(|a| a.notes_path == notes_path) {
+                    a.session_id = Some(id.to_string());
+                }
+            }
+        }
     }
 
     /// Kill every embedded child. Called on app exit so the `claude` processes we
@@ -75,6 +168,42 @@ pub fn decode_chunk(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
     }
 }
 
+/// Which tool runs the session, and its notes (canonical) when it is not Claude Code.
+///
+/// The notes are the record of which tool a session runs in; the renderer need only say
+/// which session. An explicit agent wins: +New sends it for a session whose notes may not
+/// exist yet. `verify` confines the notes to the configured roots.
+fn resolve_agent(
+    explicit: Option<&str>,
+    notes_path: Option<&str>,
+    verify: impl Fn(&str) -> Result<std::path::PathBuf, String>,
+) -> Result<(crate::agents::AgentId, Option<String>), String> {
+    use crate::agents::AgentId;
+    let notes = notes_path.map(str::trim).filter(|n| !n.is_empty());
+    let verified = notes.map(verify);
+    // Notes that cannot be confirmed (outside the roots: its space was moved) are still read
+    // for their agent — only to refuse launching another tool's session as Claude Code,
+    // which is what taking "no notes" to mean Claude used to do.
+    let readable = match (&verified, notes) {
+        (Some(Ok(p)), _) => Some(p.clone()),
+        (Some(Err(_)), Some(n)) => Some(std::path::PathBuf::from(n)),
+        _ => None,
+    };
+    let recorded = readable
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|c| crate::reader::parse_frontmatter(&c).get("agent").cloned());
+    let agent = AgentId::parse(explicit.or(recorded.as_deref()))?;
+    match (agent, verified) {
+        (AgentId::Claude, _) => Ok((AgentId::Claude, None)),
+        (_, Some(Ok(p))) => Ok((agent, Some(p.to_string_lossy().into_owned()))),
+        (_, Some(Err(e))) => Err(format!(
+            "this {} session's notes cannot be confirmed ({e}), so it is not opened: open it again from its space",
+            crate::agents::session::display_name(agent)
+        )),
+        (_, None) => Err(format!("a {} session needs its notes path", agent.as_str())),
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // pty knobs: size + the three launch variants
 pub fn pty_spawn(
@@ -92,16 +221,30 @@ pub fn pty_spawn(
     // — run verbatim to CREATE a new session in this pty (the embedded +New path). Wins over
     // both branches below. session_id is then the new session's notesPath (the routing key).
     command: String,
+    // "codex" or "copilot" for a session of those tools; absent or "claude" otherwise.
+    agent: Option<String>,
+    // The session's notes.md: required for a Codex or Copilot session, which the app only
+    // knows through this terminal.
+    notes_path: Option<String>,
 ) -> Result<(), String> {
     let restart_slug = restart_slug.trim().to_string();
-    if !restart_slug.is_empty()
-        && !restart_slug.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
+    if !restart_slug.is_empty() && !crate::is_safe_slug(&restart_slug) {
         return Err("invalid slug".into());
     }
+    let (agent, agent_notes) = resolve_agent(agent.as_deref(), notes_path.as_deref(), crate::notes_md_under_root)?;
     let mut sessions = state.sessions.lock().unwrap();
-    if sessions.contains_key(&session_id) {
-        return Ok(()); // already attached
+    if let Some(existing) = sessions.get_mut(&session_id) {
+        // A pty whose child already exited (user typed `exit`, or claude quit) still has
+        // its entry here: the reader thread emits pty-exit on EOF but can't reach this map.
+        // Returning early on a dead entry would block reopen forever (no new pty spawns).
+        // try_wait reaps an exited child; if it's gone, drop the stale entry so the spawn
+        // below recreates it. A still-running child means we're genuinely already attached.
+        match existing.child.try_wait() {
+            Ok(Some(_)) => {
+                sessions.remove(&session_id);
+            }
+            _ => return Ok(()),
+        }
     }
 
     // Spawn at the size the renderer already measured, so claude renders at the
@@ -120,9 +263,27 @@ pub fn pty_spawn(
     // (sourced only for interactive shells), not ~/.zprofile. A plain login shell (`-lc`)
     // skips ~/.zshrc, so a Finder-launched app (which inherits only a minimal PATH) then
     // can't find `claude`. `-ilc` sources both, matching a real terminal tab.
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+    let shell = crate::shell::user_shell();
     let command = command.trim().to_string();
-    let inner = if !command.is_empty() {
+    // Where a Codex or Copilot session starts, and its id when known at launch: the poll
+    // matches a new Codex rollout against the first, and never overwrites the second.
+    let mut agent_dir = crate::agents::session::canonical(&cwd);
+    let mut agent_id: Option<String> = None;
+    let inner = if let Some(notes) = agent_notes.as_deref().filter(|_| command.is_empty()) {
+        // Resume or Restart of a Codex or Copilot session (a new one comes as `command`).
+        let model = crate::config::agent_model(&crate::config::load(), agent);
+        let r = crate::agents::session::relaunch_line(agent, notes, &cwd, &session_id, !restart_slug.is_empty(), &model)?;
+        agent_dir = r.dir;
+        agent_id = r.session_id;
+        r.line
+    } else if !command.is_empty() {
+        if let Some(notes) = agent_notes.as_deref() {
+            // A new session: Copilot's id is the one the app wrote into its notes.
+            agent_id = std::fs::read_to_string(notes)
+                .ok()
+                .and_then(|c| crate::reader::parse_frontmatter(&c).get("session_id").cloned())
+                .filter(|s| crate::is_valid_session_id(s));
+        }
         // Verbatim command from start_session(embedded=true): `cd <dir> && [git checkout
         // <branch> && ] claude --model X '/start-session …'`. Every interpolation was
         // shell_quote'd in lib.rs, so it's safe to run as-is — same shape as the
@@ -133,19 +294,23 @@ pub fn pty_spawn(
         // and /save-session (which WRITE notes.md and bail in plan mode). Without it a
         // resume in plan mode can never record its close → it lingers as "stale". Matches
         // +New / Import.
+        let settings_arg = crate::launch_settings_arg();
         format!(
-            "cd {} && claude --resume {} --model {} --permission-mode auto",
+            "cd {} && claude --resume {}{} --permission-mode auto{}",
             shell_quote(&cwd),
-            shell_quote(&session_id),
-            shell_quote(CLAUDE_MODEL),
+            shell_quote(&crate::resume_target(&session_id)),
+            model_flag(),
+            settings_arg,
         )
     } else {
         // /restart-session rebuilds from notes — no transcript needed. Auto mode so the
         // skill (which writes + re-registers) and a later /close-session aren't blocked.
+        let settings_arg = crate::launch_settings_arg();
         format!(
-            "cd {} && claude --model {} --permission-mode auto {}",
+            "cd {} && claude{} --permission-mode auto{} {}",
             shell_quote(&cwd),
-            shell_quote(CLAUDE_MODEL),
+            model_flag(),
+            settings_arg,
             shell_quote(&format!("/restart-session {restart_slug}")),
         )
     };
@@ -171,17 +336,24 @@ pub fn pty_spawn(
     // xterm.js is an xterm-256color terminal — say so explicitly (rather than
     // inheriting whatever the host advertised).
     cmd.env("TERM", "xterm-256color");
-    // Some interactive rc setups `exec` a different shell (e.g. ~/.bashrc execs zsh),
-    // which discards the `-ilc` resume command. Such guards conventionally skip the exec
-    // when this marker is set, so the command runs after the rc loads PATH (nvm/mise/…).
-    cmd.env("MARKER_JUNIE_TERMINAL", "1");
     if let Some(home) = dirs::home_dir() {
         cmd.cwd(home);
     }
 
-    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let child_pid = child.process_id().unwrap_or(0);
+    // The child is live from here on — if wiring its I/O fails, kill + reap it
+    // before erroring, or it runs unmanaged forever (never in the map, so no
+    // pty_kill/kill_all can reach it) and its shell lingers as a zombie.
+    let io = pair.master.try_clone_reader().and_then(|r| pair.master.take_writer().map(|w| (r, w)));
+    let (mut reader, writer) = match io {
+        Ok(rw) => rw,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
+    };
     drop(pair.slave); // close our handle to the slave so the child owns it
 
     // Reader thread → stream output to the renderer; emit pty-exit on EOF.
@@ -205,16 +377,48 @@ pub fn pty_spawn(
         let _ = app2.emit("pty-exit", serde_json::json!({ "sessionId": sid }));
     });
 
-    sessions.insert(session_id, Session { master: pair.master, writer, child });
+    let agent_meta = agent_notes.map(|notes_path| AgentPty {
+        agent,
+        notes_path,
+        cwd: agent_dir,
+        spawned_at: std::time::SystemTime::now(),
+        pid: child_pid,
+        session_id: agent_id,
+    });
+    sessions.insert(session_id, Session { master: pair.master, writer: Arc::new(Mutex::new(writer)), child, agent: agent_meta });
+    set_live_agent_notes(&sessions.values().filter_map(|s| s.agent.clone()).collect::<Vec<_>>());
     Ok(())
 }
 
-#[tauri::command]
-pub fn pty_input(state: tauri::State<PtyManager>, session_id: String, data: String) {
-    if let Some(s) = state.sessions.lock().unwrap().get_mut(&session_id) {
-        let _ = s.writer.write_all(data.as_bytes());
-        let _ = s.writer.flush();
-    }
+/// A session's input end, shared so a write can run outside the sessions lock.
+type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Write `data` to the writer `pick` selects from the entry `id` of `map`.
+///
+/// The write blocks for as long as the child does not read its input: during shell rc
+/// startup, while node is busy, or forever for a stopped process. The writer is
+/// therefore cloned out of the map first and the sessions lock is released before the
+/// write, so other terminals keep taking input and `pty_kill` can still end this one.
+/// Killing the child closes the pty, which makes the stuck write fail and return.
+fn send_input<V>(
+    map: &Mutex<HashMap<String, V>>,
+    id: &str,
+    data: &[u8],
+    pick: impl FnOnce(&V) -> &SharedWriter,
+) {
+    let Some(writer) = map.lock().unwrap().get(id).map(|v| Arc::clone(pick(v))) else {
+        return;
+    };
+    let mut w = writer.lock().unwrap();
+    let _ = w.write_all(data);
+    let _ = w.flush();
+}
+
+/// Async so a write that blocks on a child not reading its input stalls a worker
+/// thread, not the main thread that runs the whole window.
+#[tauri::command(async)]
+pub fn pty_input(state: tauri::State<'_, PtyManager>, session_id: String, data: String) {
+    send_input(&state.sessions, &session_id, data.as_bytes(), |s| &s.writer);
 }
 
 #[tauri::command]
@@ -228,7 +432,12 @@ pub fn pty_resize(state: tauri::State<PtyManager>, session_id: String, cols: u16
 pub fn pty_kill(state: tauri::State<PtyManager>, session_id: String) {
     // Take the session out (releasing the lock at the end of THIS statement — binding
     // to a local avoids holding the mutex across the blocking wait below).
-    let session = state.sessions.lock().unwrap().remove(&session_id);
+    let session = {
+        let mut map = state.sessions.lock().unwrap();
+        let s = map.remove(&session_id);
+        set_live_agent_notes(&map.values().filter_map(|s| s.agent.clone()).collect::<Vec<_>>());
+        s
+    };
     if let Some(mut s) = session {
         let _ = s.child.kill();
         // kill() only signals; wait() reaps it. Without this the SIGKILL'd shell
@@ -239,6 +448,55 @@ pub fn pty_kill(state: tauri::State<PtyManager>, session_id: String) {
 
 #[cfg(test)]
 mod tests {
+    use super::resolve_agent;
+
+    // A session whose notes can no longer be confirmed (its space was moved) must never be
+    // launched as Claude Code when those notes say another tool runs it.
+    #[test]
+    fn a_codex_session_is_never_launched_as_claude() {
+        use crate::agents::AgentId;
+        let d = std::env::temp_dir().join(format!("ao-pty-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let codex = d.join("codex.md");
+        std::fs::write(&codex, "---\nagent: codex\nsession_id: 01a0\n---\n").unwrap();
+        let claude = d.join("claude.md");
+        std::fs::write(&claude, "---\nsession_id: c4c7\n---\n").unwrap();
+        let ok = |p: &str| Ok(std::path::PathBuf::from(p));
+        let refused = |_: &str| Err("notes.md is outside the configured roots".to_string());
+        let c = codex.to_str().unwrap();
+        assert_eq!(resolve_agent(None, Some(c), ok).unwrap(), (AgentId::Codex, Some(c.to_string())));
+        let e = resolve_agent(None, Some(c), refused).unwrap_err();
+        assert!(e.contains("Codex") && e.contains("outside the configured roots"), "{e}");
+        assert_eq!(resolve_agent(None, Some(claude.to_str().unwrap()), refused).unwrap(), (AgentId::Claude, None), "a Claude session is unchanged");
+        assert_eq!(resolve_agent(None, Some("/no/such/notes.md"), refused).unwrap(), (AgentId::Claude, None));
+        assert_eq!(resolve_agent(Some("claude"), Some(c), ok).unwrap(), (AgentId::Claude, None), "an explicit agent wins: a +New at that path");
+        assert!(resolve_agent(Some("codx"), None, ok).is_err());
+        assert!(resolve_agent(Some("codex"), None, ok).unwrap_err().contains("needs its notes path"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    use super::model_flag_from;
+    use serde_json::json;
+
+    // The default has to be "say nothing", not "say opus": an app that always passes
+    // --model overrides the user's own settings.json on every launch, which is the bug
+    // this key exists to fix.
+    #[test]
+    fn an_unset_model_sends_no_flag_at_all() {
+        assert_eq!(model_flag_from(&json!({})), "");
+        assert_eq!(model_flag_from(&json!({ "claudeModel": "" })), "");
+        assert_eq!(model_flag_from(&json!({ "claudeModel": "   " })), "");
+    }
+
+    // `[1m]` is a glob to the shell; unquoted, the launch fails with no useful error.
+    #[test]
+    fn a_chosen_model_is_shell_quoted() {
+        let out = model_flag_from(&json!({ "claudeModel": "opus[1m]" }));
+        assert!(out.starts_with(" --model "), "{out}");
+        assert!(out.contains("opus[1m]"), "{out}");
+        assert!(out.contains('\'') || out.contains('\\'), "brackets must be escaped: {out}");
+    }
+
     use super::{decode_chunk, shell_quote};
 
     #[test]
@@ -319,5 +577,47 @@ mod tests {
         assert!(carry.is_empty());
         assert!(out.starts_with('a') && out.ends_with('b'));
         assert!(out.contains('\u{FFFD}'));
+    }
+
+    use super::{send_input, SharedWriter};
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    /// A pty whose child is not reading: write() blocks until `release` fires.
+    struct StalledPty {
+        entered: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+    impl Write for StalledPty {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().unwrap().recv();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // A paste into a terminal that is not reading blocks in write(). If that write held
+    // the sessions lock, no other terminal could take input and pty_kill could not
+    // remove the stuck one, so the window stayed frozen until the child read.
+    #[test]
+    fn a_stalled_write_does_not_hold_the_sessions_lock() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer: SharedWriter = Arc::new(Mutex::new(Box::new(StalledPty {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+        })));
+        let map = Arc::new(Mutex::new(HashMap::from([("s".to_string(), writer)])));
+        let m2 = Arc::clone(&map);
+        let t = std::thread::spawn(move || send_input(&m2, "s", b"paste", |w| w));
+        entered_rx.recv().unwrap(); // the write is now blocked inside the pty
+        let free = map.try_lock().is_ok();
+        release_tx.send(()).unwrap();
+        t.join().unwrap();
+        assert!(free, "the sessions lock is held for the whole blocked write");
     }
 }

@@ -80,7 +80,18 @@ count=$(printf '%s' "$matches" | grep -c .)
 
 Read `$NOTES_PATH`. Parse frontmatter (`session_id`, `category`, `ticket`, `name`,
 `branch`, `started_at`) and the body sections (Goal, Open questions, Next steps,
-Session history).
+Other models, Session history).
+
+When `## Other models` is present, other models are invited to this session: run the
+`guide` command it names (`python3 ~/.claude/skills/lib/ao_ask.py guide --session …`) and
+follow it for the rest of the session. They read this session and advise; you decide.
+
+**Stop here** when the frontmatter has `agent:` set to anything other than `claude`, or
+has `collab_mode:`. Say, in one line: "This session runs in <Codex|Copilot> — restart it
+from the dashboard, which opens it in the app's terminal" (or "This is a collab: it has no
+terminal to restart in"). Continuing would point `session_id` at this Claude Code session
+while `agent:` still names the other tool, and the next Resume would open the wrong
+conversation.
 
 ### Step 3 — Resolve current session ID
 
@@ -113,29 +124,102 @@ for f in sorted(glob.glob(os.path.expanduser('~/.claude/sessions/*.json')), key=
 ")
 ```
 
+### Step 3.5 — Collision guard (NEVER hijack an active session)
+
+`SESSION_ID` is **this terminal's** session, and Step 4 points it at `$NOTES_PATH`. If this
+terminal is ALREADY the active session for *different* work, registering would silently
+re-point the id and **detach that session** from the active list — its `notes.md` survives on
+disk, but it vanishes from the dashboard and from `/list-sessions`. Same guard as
+`/start-session` Step 4.5: a session you want to reopen deserves its own terminal rather than
+cannibalizing the one you are in.
+
+```bash
+EXISTING=$(python3 - "$SESSION_ID" "$NOTES_PATH" <<'PY'
+import json, os, sys
+sid, target = sys.argv[1], sys.argv[2]
+p = os.path.expanduser('~/.claude/active-sessions.json')
+try: d = json.load(open(p))
+except Exception: d = {}
+cur = (d.get(sid) or {}).get('notes_path', '')
+# Collision only if this terminal is already bound to a DIFFERENT, still-existing workspace.
+if cur and os.path.abspath(cur) != os.path.abspath(target) and os.path.exists(cur):
+    print(cur)
+PY
+)
+```
+
+- **`$EXISTING` empty** → fresh terminal (or the id already points at this same workspace): proceed normally through Steps 4–7.
+- **`$EXISTING` non-empty** → this terminal is the live session for `$EXISTING`. Do NOT silently proceed. Use `AskUserQuestion`:
+  - **Reopen it in a fresh terminal (default, recommended)** — **stop here and write nothing**: skip Steps 4, 4.5, 5 and 6 entirely (no `active-sessions.json` write, no un-archive, no branch checkout, no rename). Tell the user to open a new terminal (dashboard **+New**, or `claude` in a shell) and run `/restart-session <FOLDER>` there. Both sessions stay intact and recoverable.
+  - **Re-bind this terminal (only if the current work is truly done)** — proceed normally through Steps 4–7; the session this terminal currently holds detaches (its `notes.md` stays on disk, reopen it later with `/restart-session`).
+
 ### Step 4 — Register in active-sessions.json
 
 Point this NEW `$SESSION_ID` at the existing `$NOTES_PATH` (substitute frontmatter values):
 
 ```bash
-python3 - <<EOF
-import json, os
+CATEGORY="<CATEGORY from frontmatter>"
+TICKET="<TICKET from frontmatter>"
+NAME="<NAME from frontmatter>"
+NOW=$(date +"%Y-%m-%d %H:%M")
+# Values go through argv, never spliced into the Python: a name like "fix l'import" must not break it.
+python3 - "$SESSION_ID" "$NOTES_PATH" "$CATEGORY" "$TICKET" "$NAME" "$NOW" <<'PY'
+import json, os, sys
+sid, notes_path, category, ticket, name, now = sys.argv[1:7]
 p = os.path.expanduser('~/.claude/active-sessions.json')
 data = {}
 if os.path.exists(p):
     try: data = json.load(open(p))
     except: data = {}
-data['$SESSION_ID'] = {
-    'notes_path': '$NOTES_PATH',
-    'category': '<CATEGORY from frontmatter>',
-    'ticket': '<TICKET from frontmatter>',
-    'name': '<NAME from frontmatter>',
-    'started_at': '$(date +"%Y-%m-%d %H:%M")'
+data[sid] = {
+    'notes_path': notes_path,
+    'category': category,
+    'ticket': ticket,
+    'name': name,
+    'started_at': now
 }
 tmp = p + '.tmp'
 json.dump(data, open(tmp, 'w'), indent=2); os.replace(tmp, p)
+PY
+```
+
+### Step 4.1 — Point the notes.md frontmatter at THIS session
+
+Registering in `active-sessions.json` is not enough: the dashboard resolves a
+historical card from the notes.md **frontmatter** `session_id:`. Leaving it on the
+previous id makes the card offer to resume the OLD conversation while the registry
+points at the new one — the two disagree, and Resume silently reopens the wrong
+session. Rewrite it now, so registry and notes agree.
+
+```bash
+python3 - <<EOF
+import os
+p = "$NOTES_PATH"
+sid = "$SESSION_ID"
+lines = open(p).read().splitlines()
+if not lines or lines[0].strip() != '---':
+    print("WARN: no frontmatter — session_id NOT updated")
+else:
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == '---'), None)
+    if end is None:
+        print("WARN: unterminated frontmatter — session_id NOT updated")
+    else:
+        for i in range(1, end):
+            if lines[i].startswith('session_id:'):
+                lines[i] = f'session_id: {sid}'
+                break
+        else:
+            lines.insert(1, f'session_id: {sid}')
+        tmp = p + '.tmp'
+        open(tmp, 'w').write("\n".join(lines) + "\n")
+        os.replace(tmp, p)
+        print(f"frontmatter session_id → {sid}")
 EOF
 ```
+
+No Session-history line is written here on purpose: a completed-looking entry would
+classify the session as **Closed** the moment it restarts. The next `/save-session`
+(in progress) or `/close-session` writes it with the right status.
 
 ### Step 4.5 — Un-archive (revive into the lifecycle)
 
@@ -182,6 +266,8 @@ Sync the branch recorded in the notes (not whatever the shell is on):
 
 ```bash
 if git rev-parse --git-dir >/dev/null 2>&1; then
+  # Fetch first: a branch pushed since the last fetch has no origin/<branch> to check out yet.
+  git fetch --all --prune || echo "WARN: fetch failed"
   NOTES_BRANCH="<BRANCH from Step 2 frontmatter>"
   CURRENT_BRANCH=$(git branch --show-current)
   if [ -z "$NOTES_BRANCH" ] || [ "$NOTES_BRANCH" = "to fill" ]; then
@@ -200,7 +286,6 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
       fi
     fi
   fi
-  git fetch --all --prune || echo "WARN: fetch failed"
   if [ -n "$BRANCH" ] && git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
     git rebase "origin/$BRANCH" || { git rebase --abort; echo "WARN: conflicts on origin/$BRANCH — aborted"; }
   fi
@@ -238,10 +323,17 @@ else:
 EOF
 ```
 
-### Step 7 — Brief the user
+### Step 7 — Brief the user (refresh Goal/Next steps if plan changed)
 
-Read the current session's `cwd` from its `~/.claude/sessions/<pid>.json`. Print a
-tight 5-second summary:
+Read the current session's `cwd` from its `~/.claude/sessions/<pid>.json`.
+
+**If the session's plan has changed** (you see the next steps are no longer realistic/clear, or the Goal has drifted — common after a restart) — rewrite them:
+- Edit Goal to one line if it needs it.
+- Edit Next steps: a todo-list (`- [ ]` items, ≤7 open, one line each); mark completed as `- [x]`.
+Mark with `👤` a step that needs an action from the person (a decision, a capture on a device, a message to send): `- [ ] 👤 …`.
+- Brief the user that you've refreshed the plan (one sentence).
+
+Print a tight 5-second summary:
 
 ```
 Loaded <SLUG> from <NOTES_PATH>.
@@ -250,6 +342,7 @@ Loaded <SLUG> from <NOTES_PATH>.
 **Branch:** <BRANCH> (synced)
 **Open questions:** <list>
 **Next steps:** <list>
+**Other models:** <the invited models, only when `## Other models` is present>
 
 Last session: <last Session history entry>
 

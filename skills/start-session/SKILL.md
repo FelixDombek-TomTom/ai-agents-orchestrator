@@ -1,10 +1,12 @@
 ---
 name: start-session
 description: >-
-  Open a new session: creates a workspace + notes.md under the category's
-  configured folder, registers it in ~/.claude/active-sessions.json, syncs the
-  git repo, and renames the session. Categories & note locations come from your
-  config. Aborts if the workspace already exists (use /restart-session instead).
+  Open a new session: creates a notes folder + notes.md under the category's
+  configured folder, registers it in ~/.claude/active-sessions.json, renames the
+  session, and — only when that folder is inside a git repo — fetches and rebases
+  the branch onto origin. No checkout and no worktree is ever created. Categories
+  & note locations come from your config. Aborts if the folder already exists
+  (use /restart-session instead).
   Trigger on "/start-session", "start a session", "/start-session FEAT PROJ-123 short-name".
 allowed-tools: Bash Read Write AskUserQuestion
 argument-hint: "<CATEGORY> <TICKET-OR-NAME> [name]"
@@ -12,8 +14,10 @@ argument-hint: "<CATEGORY> <TICKET-OR-NAME> [name]"
 
 # /start-session — open a session
 
-Bootstraps a per-session workspace with a `notes.md`, registers the active
-session, and syncs the git repo. Categories and their folders come from your
+Bootstraps a per-session notes folder with a `notes.md`, registers the active
+session, and — only if that folder is inside a git repo — fetches and rebases the
+branch onto `origin` (Step 8). Nothing is checked out and no worktree is created:
+the folder holds notes, not code. Categories and their folders come from your
 config (`~/.config/ai-agents-orchestrator/config.json`) — edit them in the app's
 Settings, not here.
 
@@ -29,7 +33,7 @@ If plan mode is active (a `Plan mode is active` system reminder is present): sto
 Read `$ARGUMENTS`. Forms: `<CATEGORY> <TICKET-OR-NAME>`, `<CATEGORY> <TICKET> <name>`,
 or empty/partial → prompt for missing fields with `AskUserQuestion`.
 
-- `CATEGORY` — uppercase it; it must be one of the configured categories:
+- `CATEGORY` — match it case-insensitively against the configured categories, then keep the configured spelling (a `bugs` category stays `bugs`; never uppercase it):
   ```bash
   python3 ~/.claude/skills/lib/aoconfig.py categories
   ```
@@ -37,8 +41,9 @@ or empty/partial → prompt for missing fields with `AskUserQuestion`.
   categories, or tell the user to add it in Settings / via the +New dialog).
 - `TICKET` — keep only if it matches `^[A-Za-z][A-Za-z0-9]*-[0-9]+$` (e.g. `PROJ-1234`); uppercase it. Else empty.
 - `PR_LINK` — if a `--pr <url>` token appears (the dashboard's +New passes it for REVIEW sessions), capture `<url>` and **strip `--pr <url>` from the args** before computing NAME. Keep only a GitHub PR URL (`https://github.com/owner/repo/pull/N`); else empty. Default empty.
-- `ROOT` — if a `--root <space>` token appears (the dashboard's +New passes it when more than one space is configured, to pick which space a category that exists in several should land under), capture `<space>` and **strip `--root <space>` from the args** before computing NAME. Else empty.
-- `NAME` — anything else (after stripping any `--pr <url>` and `--root <space>`). If absent and a `TICKET` was given, ask for a short name (3–6 words).
+- `ROOT` — if `--root "<space>"` appears (the dashboard's +New passes it when more than one space is configured, to pick which space a category that exists in several should land under), capture `<space>` and **strip the whole `--root "<space>"` from the args** before computing NAME. The name is double-quoted and may contain spaces (`--root "My Perso"` → `ROOT=My Perso`): take everything between the quotes, not the next word. Else empty.
+- `START_IN` — if `--start-in "<dir>"` appears (the dashboard's +New passes it when the user chose a folder to start in), capture the absolute folder between the quotes and **strip the whole `--start-in "<dir>"` from the args** before computing NAME. It is where this session works, so Resume goes back there. Else empty.
+- `NAME` — anything else (after stripping any `--pr <url>`, `--root "<space>"` and `--start-in "<dir>"`). If absent and a `TICKET` was given, ask for a short name (3–6 words).
 
 ## Step 2 — Compute slug + path
 
@@ -104,6 +109,30 @@ else:
 
 If empty, fall back to `SESSION_ID="unknown"`.
 
+## Step 4.5 — Collision guard (NEVER hijack an active session)
+
+`SESSION_ID` is **this terminal's** session. `/start-session` binds the current terminal to the new ticket — so if this terminal is ALREADY an active session for *different* work, proceeding would silently re-point the id to the new ticket and **detach the existing session** from the active list (its `notes.md` survives on disk, but it vanishes from the dashboard / `/list-sessions` active view). This has bitten us more than once: a session started to continue *already-underway* work must become its OWN session, not cannibalize the current one.
+
+```bash
+EXISTING=$(python3 - "$SESSION_ID" "$NOTES_PATH" <<'PY'
+import json, os, sys
+sid, target = sys.argv[1], sys.argv[2]
+p = os.path.expanduser('~/.claude/active-sessions.json')
+try: d = json.load(open(p))
+except Exception: d = {}
+cur = (d.get(sid) or {}).get('notes_path', '')
+# Collision only if this terminal is already bound to a DIFFERENT, still-existing workspace.
+if cur and os.path.abspath(cur) != os.path.abspath(target) and os.path.exists(cur):
+    print(cur)
+PY
+)
+```
+
+- **`$EXISTING` empty** → fresh terminal (or the id already points at this same workspace): proceed normally through Steps 5–9.
+- **`$EXISTING` non-empty** → this terminal is the live session for `$EXISTING`. Do NOT silently proceed. Use `AskUserQuestion`:
+  - **New session in a fresh terminal (default, recommended)** — keep this terminal on its current session. Still create the new workspace + real notes/brief (Step 6 + 6.5) so it's ready, but write its frontmatter `session_id:` **empty** and `branch:` as `to fill` (the new terminal creates the real branch on open), and **SKIP Step 7 (register), Step 8 (git sync) and Step 9 (rename)** — do not touch `active-sessions.json` or the current terminal's git branch. Then tell the user to open a new terminal (dashboard **+New**, or `claude` in a shell) and run `/restart-session <FOLDER>` to bind it there. Both sessions stay intact and recoverable.
+  - **Re-bind this terminal (only if the current work is truly done)** — proceed normally through Steps 5–9; the current session detaches (its `notes.md` stays on disk, reopen later with `/restart-session`).
+
 ## Step 5 — Resolve branch
 
 ```bash
@@ -136,13 +165,14 @@ ticket: <TICKET or empty>
 name: <NAME>
 branch: <BRANCH or "to fill">
 pr_link: <PR_LINK or empty>
+start_in: <START_IN — omit the line when empty>
 started_at: <NOW>
 ---
 
 # <TITLE>
 
 ## Goal
-<one-line why — fill in>
+<one-line why — FILL IN>
 
 ## Branch
 <BRANCH or "to fill">
@@ -157,31 +187,57 @@ started_at: <NOW>
 - [ ] …
 
 ## Next steps
-1. …
+- [ ] …
 
 ## Session history
 ```
 
+A new session starts with at most one PR and one ticket, so the template writes the plain
+`pr_link:` / `ticket:` keys. Should the work later span several (a task split across two
+PRs, a sub-task this session filed), `/save-session` and `/close-session` add the extras as
+`pr_links:` / `tickets:` lists alongside these primaries — do not pre-write empty list keys here.
+
+Write only the ticket passed as an argument. No `tickets:` list and no `ticket_states:` for
+any other ticket, even one you know is linked to it, related, or its parent — a session
+started for one ticket is about that ticket. Shipped: a session started from inside another
+one wrote the three tickets Jira links to its ticket into the new notes.md, and the card
+listed work the session had nothing to do with.
+
+## Step 6.5 — Write real Goal and initial Next-steps plan
+
+Read the notes you just created. **DO NOT leave `<fill in>` placeholders.** Rewrite:
+- **Goal**: a single line capturing what was asked (the real why), in plain English.
+- **Next steps**: a todo-list (`- [ ]` items), 3–7 items, one line each. Concrete: what comes next (not general advice). Mark any already-done items as `- [x]`.
+Mark with `👤` a step that needs an action from the person (a decision, a capture on a device, a message to send): `- [ ] 👤 …`.
+
+Both are mandatory — stop and ask the user if the task is unclear. If you can infer the real goal from the context, write it yourself (don't push it to the user later).
+
+Use the Edit tool to replace the `<one-line why — FILL IN>` and the `- [ ] …` Next steps.
+
 ## Step 7 — Register in active-sessions.json
 
+> **Skip this step** if Step 4.5's collision guard fired and the user chose "New session in a fresh terminal" — the workspace stays unbound (empty `session_id`) until `/restart-session` opens it elsewhere.
+
 ```bash
-python3 - <<EOF
-import json, os
+# Values go through argv, never spliced into the Python: a name like "fix l'import" must not break it.
+python3 - "$SESSION_ID" "$NOTES_PATH" "$CATEGORY" "$TICKET" "$NAME" "$NOW" <<'PY'
+import json, os, sys
+sid, notes_path, category, ticket, name, now = sys.argv[1:7]
 path = os.path.expanduser('~/.claude/active-sessions.json')
 data = {}
 if os.path.exists(path):
     try: data = json.load(open(path))
     except: data = {}
-data['$SESSION_ID'] = {
-    'notes_path': '$NOTES_PATH',
-    'category': '$CATEGORY',
-    'ticket': '${TICKET}',
-    'name': '$NAME',
-    'started_at': '$NOW'
+data[sid] = {
+    'notes_path': notes_path,
+    'category': category,
+    'ticket': ticket,
+    'name': name,
+    'started_at': now
 }
 tmp = path + '.tmp'
 json.dump(data, open(tmp, 'w'), indent=2); os.replace(tmp, path)
-EOF
+PY
 ```
 
 ## Step 8 — Git sync (only if in a repo)
@@ -210,6 +266,8 @@ Never use `--force`, `--no-verify`, or `--skip`. If it conflicts, abort and let 
 
 ## Step 9 — Rename the session
 
+> **Skip this step** if Step 4.5's collision guard fired and the user chose "New session in a fresh terminal" — do not rename the current terminal, it still belongs to its existing session.
+
 ```bash
 NEW_NAME="$CATEGORY | $NAME"
 [ -n "$TICKET" ] && NEW_NAME="$NEW_NAME | $TICKET"
@@ -232,7 +290,7 @@ else:
 EOF
 ```
 
-## Step 10 — Final output
+## Step 11 — Final output
 
-Print a short summary: notes.md path · branch · git-sync result · renamed-to (or
-`/rename …` fallback) · reminder to fill in Goal + Open questions.
+Print a short summary: notes.md path · Goal (one line) · Next steps (count) · branch · git-sync result · renamed-to (or
+`/rename …` fallback). The Goal + Next steps are now locked in.

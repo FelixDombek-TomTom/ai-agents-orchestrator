@@ -59,22 +59,29 @@
     const nextTrim = next.length > 64 ? next.slice(0, 63) + '…' : next
     const badges =
       (urgent ? '<span class="kb-badge urgent">⚡ urgent</span>' : '') +
-      (waiting ? '<span class="kb-badge waiting">WAIT</span>' : (stale ? '<span class="kb-badge stale">stale</span>' : ''))
-    // Ticket / PR as clickable service icons (open via the global .pill / data-url handler).
+      (waiting ? '<span class="kb-badge waiting">WAIT</span>' : (stale ? '<span class="kb-badge stale">idle</span>' : ''))
+    // Ticket / PR as clickable service icons (open via the global .pill / data-url
+    // handler; several PRs → a count badge + the picker popover, see ui.js prPill).
     const icons = [
-      (window.prPill ? window.prPill(s.prLink) : ''),
+      (window.prPill ? window.prPill(s) : ''),
     ].filter(Boolean).join('')
     // The board is the at-a-glance view, so show the ticket as a number chip (not a
     // bare icon). Clickable when a tracker URL is configured; a plain label otherwise.
+    // Extra tickets ride a `+N` suffix, same as the list card.
     const tbase = (window.CSM_CONFIG && window.CSM_CONFIG.ticketBaseUrl) || ''
-    const ticketChip = (s.ticket && /[a-z0-9]/i.test(s.ticket))
+    const tickets = window.ticketsOf ? window.ticketsOf(s) : (s.ticket ? [s.ticket] : [])
+    const tExtra = tickets.length > 1 ? `<span class="multi-suffix">+${tickets.length - 1}</span>` : ''
+    const ticketChip = tickets.length
       ? (tbase
-          ? `<button class="kb-chip kb-chip-ticket ticket-chip" data-url="${escapeHtml(tbase + s.ticket)}" data-tip="${escapeHtml(s.ticket)} · open ticket">${escapeHtml(s.ticket)}</button>`
-          : `<span class="kb-chip kb-chip-ticket" title="${escapeHtml(s.ticket)}">${escapeHtml(s.ticket)}</span>`)
+          ? `<button class="kb-chip kb-chip-ticket ticket-chip" data-url="${escapeHtml(tbase + tickets[0])}" data-tip="${escapeHtml(tickets.join(' · '))}">${escapeHtml(tickets[0])}${tExtra}</button>`
+          : `<span class="kb-chip kb-chip-ticket" title="${escapeHtml(tickets.join(' · '))}">${escapeHtml(tickets[0])}${tExtra}</span>`)
       : ''
     // No per-card space chip on the board — the shared ⚲ Filter popover (Spaces
     // section) scopes it instead.
     const chips = [
+      // Which agent runs it (none for Claude Code), as on the list card.
+      window.agentChip ? window.agentChip(s) : '',
+      window.omChip ? window.omChip(s) : '',
       s.category ? chip(s.category, { cat: true }) : '',
       ticketChip,
     ].filter(Boolean).join('')
@@ -125,7 +132,9 @@
     }
     if (it.kind === 'note') {
       const n = boardState.notes.find((x) => x.id === it.id)
-      return !window.queryMatches || window.queryMatches(n ? n.text : '')
+      // An empty note is one being written: a search must not hide it from its author.
+      if (!n || !n.text) return true
+      return !window.queryMatches || window.queryMatches(n.text)
     }
     if (it.kind === 'group') return CSMBoard.orderedItems(boardState, 'g:' + it.id).some(visible)
     return true
@@ -367,10 +376,12 @@
       const addNote = e.target.closest('[data-add-note]')
       if (addNote) {
         const col = addNote.dataset.addNote
-        applyBoard(CSMBoard.addNote(CSMBoard.load(), col, ''))
-        const body = host.querySelector(`[data-col-drop="${CSS.escape(col)}"]`)
-        const notes = body ? body.querySelectorAll('[data-note-edit]') : []
-        if (notes.length) startNoteEdit(notes[notes.length - 1])
+        const next = CSMBoard.addNote(CSMBoard.load(), col, '')
+        applyBoard(next)
+        // By id: the last rendered note is an older one whenever a search hides some.
+        const id = next.notes.length ? next.notes[next.notes.length - 1].id : null
+        const span = id && host.querySelector(`[data-note-edit="${CSS.escape(id)}"]`)
+        if (span) startNoteEdit(span)
         return
       }
       const addSess = e.target.closest('[data-add-session]')
@@ -457,6 +468,14 @@
       }
       return { type: 'insert', container, key: groupBody ? groupBody.dataset.groupDrop : colBody.dataset.colDrop, isGroup: !!groupBody, index, items }
     }
+    // t.index counts the RENDERED items, and a search or filter hides some of them. The
+    // mutators splice into the container's full order, so name the rendered neighbours
+    // and let the model find them there.
+    function refOf(el) { return el ? (el.classList.contains('kb-group') ? 'g:' + el.dataset.group : el.dataset.id) : null }
+    function fullIndex(state, t, movingRef) {
+      const key = t.isGroup ? 'g:' + t.key : t.key
+      return CSMBoard.dropIndex(state, key, movingRef, refOf(t.items[t.index]), refOf(t.items[t.index - 1]))
+    }
     function showIns(t) {
       if (!insEl) { insEl = document.createElement('div'); insEl.className = 'kb-ins'; document.body.appendChild(insEl) }
       const br = t.container.getBoundingClientRect()
@@ -536,7 +555,7 @@
       if (!t) return
       const load = CSMBoard.load()
       if (d.isGroup) {
-        if (t.type === 'insert' && !t.isGroup) applyBoard(CSMBoard.moveGroup(load, d.gid, t.key, t.index))
+        if (t.type === 'insert' && !t.isGroup) applyBoard(CSMBoard.moveGroup(load, d.gid, t.key, fullIndex(load, t, 'g:' + d.gid)))
         return
       }
       if (t.type === 'merge') {
@@ -546,14 +565,14 @@
         if (gid) { applyBoard(CSMBoard.addToGroup(load, gid, d.id)); return }   // add to target's group
         const colBody = t.card.closest('[data-col-drop]')
         if (!colBody) return
-        const tops = [...colBody.querySelectorAll(':scope > .kb-card, :scope > .kb-group')]
-        const at = tops.indexOf(t.card)
-        applyBoard(CSMBoard.createGroup(load, colBody.dataset.colDrop, [targetId, d.id], 'Group', at < 0 ? undefined : at))
+        // The new group takes the target's place in the column's full order.
+        const at = CSMBoard.dropIndex(load, colBody.dataset.colDrop, d.id, targetId, null)
+        applyBoard(CSMBoard.createGroup(load, colBody.dataset.colDrop, [targetId, d.id], 'Group', at))
         return
       }
       // insert at a position in a group body or a column body
-      if (t.isGroup) applyBoard(CSMBoard.addToGroup(load, t.key, d.id, t.index))
-      else applyBoard(CSMBoard.moveItem(load, d.kind, d.id, t.key, t.index))
+      if (t.isGroup) applyBoard(CSMBoard.addToGroup(load, t.key, d.id, fullIndex(load, t, d.id)))
+      else applyBoard(CSMBoard.moveItem(load, d.kind, d.id, t.key, fullIndex(load, t, d.id)))
     })
   }
 

@@ -6,6 +6,22 @@
 
 use crate::config;
 
+/// The outcome of an osascript launch. A launch the user never sees (Automation
+/// permission denied, terminal app missing) exits non-zero with the reason on stderr;
+/// that reason becomes the error, or the exit status when stderr is empty.
+#[cfg(target_os = "macos")]
+fn osascript_result(out: std::process::Output) -> Result<(), String> {
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if stderr.is_empty() {
+        Err(format!("osascript failed ({})", out.status))
+    } else {
+        Err(stderr)
+    }
+}
+
 /// Run a shell command in a new iTerm2 tab. The command is delivered to osascript
 /// as an `on run argv` argument — never interpolated into the AppleScript body —
 /// so there is no AppleScript/shell injection (mirrors the Electron ADR-005 shape).
@@ -25,9 +41,9 @@ fn run_in_iterm_tab(cmd: &str) -> Result<(), String> {
             "-e", "end run",
         ])
         .arg(cmd)
-        .spawn()
-        .map(|_| ())
+        .output()
         .map_err(|e| e.to_string())
+        .and_then(osascript_result)
 }
 
 /// Run a shell command in a new Terminal.app window. Same `on run argv` shape as
@@ -46,9 +62,9 @@ fn run_in_terminal_app(cmd: &str) -> Result<(), String> {
             "-e", "end run",
         ])
         .arg(cmd)
-        .spawn()
-        .map(|_| ())
+        .output()
         .map_err(|e| e.to_string())
+        .and_then(osascript_result)
 }
 
 /// Launch `cmd` in the user's chosen terminal. The selector comes from
@@ -113,7 +129,21 @@ fn reveal_in(app_name: &str, tty: &str, select: bool) -> bool {
                 -- does NOT bring its window forward, so `activate` showed whatever
                 -- window was current (wrong one). `select w` raises the right
                 -- window; then select the tab + the (possibly split-pane) session.
-                select w
+                --
+                -- A HOTKEY window is not an ordinary window: it is hidden by iTerm's
+                -- hotkey mechanism, and `select w` + `activate` select the tab without
+                -- ever un-hiding it (the user sees nothing happen). Those windows only
+                -- come back via `reveal hotkey window`. Wrapped in `try` so an older
+                -- iTerm lacking the `is hotkey window` property falls back to `select w`
+                -- instead of erroring out the whole script.
+                set didReveal to false
+                try
+                  if (is hotkey window of w) then
+                    tell w to reveal hotkey window
+                    set didReveal to true
+                  end if
+                end try
+                if not didReveal then select w
                 tell t to select
                 tell s to select
                 activate
@@ -181,20 +211,13 @@ const KNOWN_TERMINALS: &[&str] = &[
     "gnome-terminal", "konsole", "xfce4-terminal", "kitty", "alacritty", "foot", "xterm",
 ];
 
-/// Build the argv to run `cmd` in `bin`. Runs the user's own `shell` as an INTERACTIVE
-/// LOGIN shell so their full rc loads (PATH via nvm/mise/etc. — a plain `-lc` skips
-/// ~/.bashrc/~/.zshrc, so tools like `claude` aren't found), then keeps the window open
-/// with a trailing interactive shell. `cmd` is a single `-ilc` argument (never
-/// re-interpolated), so the caller's shell-quoting is preserved — no injection.
-///
-/// MARKER_JUNIE_TERMINAL=1 is set via an `env` prefix (NOT process env: gnome-terminal
-/// routes through gnome-terminal-server, which may not carry our environment). Some rc
-/// setups `exec` another shell for interactive sessions (e.g. ~/.bashrc execs zsh), which
-/// would discard the `-c` command; such guards skip the exec when this is set. It's
-/// unset before the trailing shell so the kept-open window is the user's normal shell.
+/// Build the argv to run `cmd` in `bin`, keeping the window open after the command
+/// exits (`; exec bash`) to match the macOS `do script` behaviour. Each terminal has
+/// its own "run this program" flag. `cmd` is passed as a single `bash -lc` argument
+/// (never re-interpolated), so the caller's shell-quoting is preserved — no injection.
 #[cfg(not(target_os = "macos"))]
-fn terminal_argv(bin: &str, shell: &str, cmd: &str) -> Vec<String> {
-    let script = format!("{cmd}; unset MARKER_JUNIE_TERMINAL; exec {shell} -il");
+fn terminal_argv(bin: &str, cmd: &str) -> Vec<String> {
+    let script = format!("{cmd}; exec bash");
     let head: Vec<&str> = match bin {
         "gnome-terminal" => vec![bin, "--"],
         "xfce4-terminal" => vec![bin, "-x"],
@@ -204,10 +227,7 @@ fn terminal_argv(bin: &str, shell: &str, cmd: &str) -> Vec<String> {
         _ => vec![bin, "-e"],
     };
     let mut v: Vec<String> = head.into_iter().map(String::from).collect();
-    v.extend([
-        "env".to_string(), "MARKER_JUNIE_TERMINAL=1".to_string(),
-        shell.to_string(), "-ilc".to_string(), script,
-    ]);
+    v.extend(["bash".to_string(), "-lc".to_string(), script]);
     v
 }
 
@@ -258,8 +278,7 @@ pub(crate) fn launch_in_terminal(cmd: &str) -> Result<(), String> {
             KNOWN_TERMINALS.join(", ")
         )
     })?;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-    let argv = terminal_argv(&bin, &shell, cmd);
+    let argv = terminal_argv(&bin, cmd);
     std::process::Command::new(&argv[0])
         .args(&argv[1..])
         .spawn()
@@ -286,15 +305,43 @@ mod tests {
 
     #[test]
     fn terminal_argv_per_terminal_exec_flags() {
-        let sh = "/bin/bash";
-        let s = "X; unset MARKER_JUNIE_TERMINAL; exec /bin/bash -il";
-        let m = "MARKER_JUNIE_TERMINAL=1";
-        assert_eq!(terminal_argv("gnome-terminal", sh, "X"), vec!["gnome-terminal", "--", "env", m, sh, "-ilc", s]);
-        assert_eq!(terminal_argv("konsole", sh, "X"),        vec!["konsole", "-e", "env", m, sh, "-ilc", s]);
-        assert_eq!(terminal_argv("xterm", sh, "X"),          vec!["xterm", "-e", "env", m, sh, "-ilc", s]);
-        assert_eq!(terminal_argv("alacritty", sh, "X"),      vec!["alacritty", "-e", "env", m, sh, "-ilc", s]);
-        assert_eq!(terminal_argv("kitty", sh, "X"),          vec!["kitty", "env", m, sh, "-ilc", s]);
-        assert_eq!(terminal_argv("foot", sh, "X"),           vec!["foot", "env", m, sh, "-ilc", s]);
-        assert_eq!(terminal_argv("xfce4-terminal", sh, "X"), vec!["xfce4-terminal", "-x", "env", m, sh, "-ilc", s]);
+        assert_eq!(terminal_argv("gnome-terminal", "echo hi"),
+                   vec!["gnome-terminal", "--", "bash", "-lc", "echo hi; exec bash"]);
+        assert_eq!(terminal_argv("konsole", "X"),   vec!["konsole", "-e", "bash", "-lc", "X; exec bash"]);
+        assert_eq!(terminal_argv("xterm", "X"),     vec!["xterm", "-e", "bash", "-lc", "X; exec bash"]);
+        assert_eq!(terminal_argv("alacritty", "X"), vec!["alacritty", "-e", "bash", "-lc", "X; exec bash"]);
+        assert_eq!(terminal_argv("kitty", "X"),     vec!["kitty", "bash", "-lc", "X; exec bash"]);
+        assert_eq!(terminal_argv("foot", "X"),      vec!["foot", "bash", "-lc", "X; exec bash"]);
+        assert_eq!(terminal_argv("xfce4-terminal", "X"), vec!["xfce4-terminal", "-x", "bash", "-lc", "X; exec bash"]);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::osascript_result;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    fn out(code: i32, stderr: &str) -> Output {
+        Output { status: ExitStatus::from_raw(code << 8), stdout: Vec::new(), stderr: stderr.into() }
+    }
+
+    #[test]
+    fn a_successful_launch_is_ok() {
+        assert_eq!(osascript_result(out(0, "")), Ok(()));
+    }
+
+    // Denied Automation permission: osascript exits 1 and explains why on stderr. The
+    // launch used to report success, so Resume did nothing and showed no error.
+    #[test]
+    fn a_denied_launch_reports_the_stderr() {
+        let err = osascript_result(out(1, "execution error: Not authorized to send Apple events to iTerm2. (-1743)\n"));
+        assert_eq!(err, Err("execution error: Not authorized to send Apple events to iTerm2. (-1743)".into()));
+    }
+
+    #[test]
+    fn a_failure_without_stderr_reports_the_exit_code() {
+        let err = osascript_result(out(1, "  ")).unwrap_err();
+        assert!(err.contains('1'), "{err}");
     }
 }

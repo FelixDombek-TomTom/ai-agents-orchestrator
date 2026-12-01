@@ -25,14 +25,23 @@
       (status || 'IDLE').toUpperCase()
   }
 
-  // Normalize a session's last-activity to epoch ms. updatedAt may be a number
-  // (epoch ms) or an ISO string; falls back to lastActivityAt then startedAt.
-  function sessionTime(s) {
-    const v = s.updatedAt || s.lastActivityAt || s.startedAt
+  // Normalize a session's last-activity to epoch ms. Each field may be a number (epoch
+  // ms) or an ISO string. Takes the MOST RECENT of updatedAt / lastActivityAt — not a
+  // fixed priority — because either can be the true "last touched" signal depending on
+  // the write path: updatedAt is the notes.md file's mtime (bumped by /save-session,
+  // /close-session, Archive…), lastActivityAt is the transcript's last message. Pause
+  // (kills the pty, no notes.md write) only bumps the transcript, so if updatedAt won
+  // outright it would show a stale, days-old "last activity" right after pausing today's
+  // work. Falls back to startedAt only when neither is present.
+  function toMs(v) {
     if (!v) return 0
     if (typeof v === 'number') return v
     const t = new Date(v).getTime()
     return Number.isNaN(t) ? 0 : t
+  }
+  function sessionTime(s) {
+    const best = Math.max(toMs(s.updatedAt), toMs(s.lastActivityAt))
+    return best || toMs(s.startedAt)
   }
 
   // Relative time, e.g. "just now" / "5m ago" / "3h ago" / a date. `now` is
@@ -67,5 +76,59 @@
     }
   }
 
-  return { truncate, escapeHtml, statusLabel, sessionTime, formatTimestamp, formatDateTime }
+  // Compact age for a card's icon row, e.g. "2m" / "5h" / "3d" / "2w" / "4mo" / "1y".
+  // Unlike formatTimestamp (verbose "5m ago", falls back to a full date), this always
+  // stays a short token — used next to a clock glyph where space is tight. `now` is
+  // injectable for deterministic tests (defaults to Date.now()).
+  function formatAge(ms, now) {
+    if (!ms) return ''
+    const ref = typeof now === 'number' ? now : Date.now()
+    const diffMin = Math.floor((ref - ms) / 60000)
+    if (diffMin < 1) return 'now'
+    if (diffMin < 60) return `${diffMin}m`
+    const diffH = Math.floor(diffMin / 60)
+    if (diffH < 24) return `${diffH}h`
+    const diffD = Math.floor(diffH / 24)
+    if (diffD < 7) return `${diffD}d`
+    const diffW = Math.floor(diffD / 7)
+    if (diffD < 30) return `${diffW}w`
+    const diffMo = Math.floor(diffD / 30)
+    if (diffMo < 12) return `${diffMo}mo`
+    return `${Math.floor(diffD / 365)}y`
+  }
+
+  // Format a future time (e.g., "in 2h 10m" for rate-limit resets).
+  // Accepts epoch ms. `now` is injectable for tests (defaults to Date.now()).
+  function formatResetIn(ms, now) {
+    if (!ms) return ''
+    const ref = typeof now === 'number' ? now : Date.now()
+    const diffMin = Math.floor((ms - ref) / 60000)
+    if (diffMin < 1) return 'now'
+    if (diffMin < 60) return `${diffMin}m`
+    const diffH = Math.floor(diffMin / 60)
+    if (diffH < 24) {
+      const remainingMin = diffMin % 60
+      return remainingMin > 0 ? `${diffH}h ${remainingMin}m` : `${diffH}h`
+    }
+    const diffD = Math.floor(diffH / 24)
+    return `${diffD}d`
+  }
+
+  // The card's re-entry cue, taken from the notes' "Next steps" section: the next
+  // ACTION, never a finished one. A ticked item advertises work already done, and a
+  // section often opens with a parenthesised preamble that is not a step at all —
+  // both used to win simply by coming first (49 of 129 cards showed one).
+  function firstNextStep(nextSteps) {
+    if (!nextSteps) return ''
+    const lines = String(nextSteps).split('\n').map(l => l.trim()).filter(Boolean)
+    const bullet = l => /^[-*]\s/.test(l)
+    const done = l => /^[-*]\s*\[[xX]\]/.test(l) || /^[-*]\s*~~/.test(l)
+    const line =
+      lines.find(l => bullet(l) && !done(l)) ||               // the next open step
+      lines.find(l => !bullet(l) && !l.startsWith('(')) ||    // a section written as prose
+      ''
+    return line.replace(/^[-*\d.)\]\s]+/, '').replace(/^\[[ xX]\]\s*/, '').trim()
+  }
+
+  return { truncate, escapeHtml, statusLabel, sessionTime, formatTimestamp, formatDateTime, formatAge, formatResetIn, firstNextStep }
 })

@@ -6,12 +6,13 @@ const POLL_INTERVAL = 5000
 function keyOf(s) { return s.notesPath || s.sessionId || s.name || '' }
 
 async function findSession() {
-  // Try running first, then closed, then archived
+  // Running first, then stale, closed and archived. Stale belongs to the Running tab,
+  // as in the main window, but get_sessions does not return it.
   const running = await window.api.getSessions()
   let found = running.find(s => keyOf(s) === targetKey)
   if (found) return { session: found, tab: 'running' }
-  for (const tab of ['closed', 'archived']) {
-    const list = await window.api.getHistoricalSessions(tab)
+  for (const [status, tab] of [['stale', 'running'], ['closed', 'closed'], ['archived', 'archived']]) {
+    const list = (await window.api.getHistoricalSessions(status)) || []
     found = list.find(s => keyOf(s) === targetKey)
     if (found) return { session: found, tab }
   }
@@ -20,8 +21,16 @@ async function findSession() {
 
 async function refresh() {
   try {
+    // The detached window has its own JS context, so it needs its own copy of the PR
+    // cache — without it every PR here would read `unknown` while the main window
+    // shows the real state.
+    if (window.api.getPrStatus) window._prStatus = (await window.api.getPrStatus()) || {}
     const { session, tab } = await findSession()
     if (session) {
+      // The lists the main window keeps, as ui.js and terminal.js read them: without this,
+      // a Codex or Copilot session looked like Claude Code here (agentFor), and Close
+      // could not find the notes of a terminal keyed by its session id.
+      window._lastSessions = [session]
       document.getElementById('win-title').textContent = session.name || 'Session'
       window.renderDetailPanel(session, tab)
       window.attachDetailEventListeners()
